@@ -166,19 +166,34 @@ npx wrangler d1 execute mail-client --remote \
 
 You should see `accounts` and `messages`.
 
-If the database already existed before labels and signatures were added, apply the additive migration:
+If the database already exists and the code is newer, apply the migrations that
+are missing:
 
 ```bash
 npm run db:migrate:remote
 ```
 
-That runs `db/migrations/001_labels_signatures.sql` through `db/migrations/016_sync_lock.sql`, which add the schema for labels, filters, contacts, IMAP sync/archive, push, filter-based forwarding, provider deletion logs, the per-account automatic-sync flag, the security tables (sessions, login rate limiting, one-time OAuth state), the cached drafts and spam folders, the short-lived body cache, and the cross-isolate sync lock.
+`db/migrations/` holds every schema change made since the first release — labels,
+filters, contacts, IMAP sync and archive, push, forwarding, deletion logs,
+security tables, the body cache, sync locks, relays, threads, folders,
+signatures and auto-reply. The script records what it applied in
+`schema_migrations` and skips it next time, so a plain rerun is always safe.
 
-If earlier migrations were already applied, only the missing ones are a problem. The script records what it applied in `schema_migrations`, so a plain rerun of the same command is enough; to force a starting point:
+Useful variants:
 
 ```bash
-node scripts/migrate.mjs remote --from=013
+node scripts/migrate.mjs remote --dry-run        # show the plan, change nothing
+node scripts/migrate.mjs remote --from=013       # start from one migration
+node scripts/migrate.mjs remote --only=019       # re-run a single file
+node scripts/migrate.mjs remote --mark-applied   # record, run nothing
 ```
+
+`--mark-applied` verifies the columns, tables and indexes of every migration
+before recording it and refuses when something is missing. It does not verify data
+changes (`UPDATE`/`INSERT`), so use it only on a database you have checked.
+
+On a **new** database only `db/schema.sql` is needed (`npm run db:init:remote`),
+which already contains the current schema.
 
 Migration `012` also invalidates existing sessions: users must sign in again. Two-factor authentication is available in Settings → Security and is disabled by default.
 
@@ -429,7 +444,7 @@ Re-run `npm run db:remote` after changing `db/schema.sql`. `CREATE TABLE IF NOT 
 | `database_id` placeholder error | Replace the placeholder in `wrangler.jsonc` for local CLI use, or set the `DB` binding in the Pages dashboard |
 | `D1_ERROR: no such table: accounts` | Apply the schema and record the baseline: `npm run db:init:remote` |
 | `D1_ERROR: no such table: labels` / `message_labels` / `app_settings` / `filters` / `contacts` / `imap_sync` / `imap_messages` / `push_subscriptions` / `push_prefs` / `forward_log` / `deletion_log` / `sessions` / `login_attempts` / `oauth_states` / `imap_body_cache` / `imap_sync_locks` / `schema_migrations` | Run `npm run db:migrate:remote`: migrations already recorded are skipped |
-| `D1_ERROR: no such column: archive_imap_bodies` / `archive_key` / `imap_archive_driver` / `auto_sync` / `delete_after_archive` / `forward_to_json` / `drafts_folder` / `spam_folder` | Run `npm run db:migrate:remote`, or apply the missing `006`–`016` migrations in order |
+| `D1_ERROR: no such column: …` (any column) | The code is newer than the database: run `npm run db:migrate:remote`. `--dry-run` lists what is pending |
 | 401 loop after login | `APP_PASSWORD` mismatch, cookie blocked, site not served over HTTPS, or the `sessions` table missing (run `node scripts/migrate.mjs remote --from=012`) |
 | 500 on every API call | Missing `DB` binding, missing secrets, or missing security tables |
 | Relay 503 | Relay provider not configured for the account and no deployment fallback |

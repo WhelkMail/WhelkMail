@@ -51,8 +51,14 @@ npm run db:init:workers:remote
 npx wrangler secret put APP_PASSWORD
 npx wrangler secret put TOKEN_ENC_KEY
 
-npm run deploy
+npm run deploy            # first install: npm run deploy -- --init-db
 ```
+
+`npm run deploy` inspects the database before publishing: with a
+`schema_migrations` registry it applies the pending migrations first, on a new
+database it publishes and then applies `db/schema.sql` plus the baseline, and on a
+database it cannot classify it stops with instructions. `--init-db` forces the new
+database path when D1 does not exist yet.
 
 `wrangler.jsonc` intentionally has no `database_id`: the Deploy to Cloudflare
 flow provisions D1 and writes its id into the new repository, and `wrangler

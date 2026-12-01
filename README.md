@@ -201,6 +201,16 @@ Workers Assets serve the build and `/api/*` goes to the Worker; the Worker's
 `[triggers] crons` block handles background sync, notifications, filters and the
 vacation responder. No separate cron deployment is needed on this target.
 
+`npm run deploy` also takes care of the database, in the safe order: with a
+`schema_migrations` registry it applies the pending migrations **before**
+publishing, on a new database it publishes and then applies `db/schema.sql` plus
+the baseline, and if it cannot classify the database it stops with instructions.
+For a first install where D1 does not exist yet:
+
+```bash
+npm run deploy -- --init-db
+```
+
 **Cloudflare Pages**
 
 Existing projects keep their D1/R2 bindings and secrets; deploying the new

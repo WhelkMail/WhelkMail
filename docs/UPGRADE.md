@@ -22,28 +22,37 @@ guide is what the in-app notice links to when a newer release exists.
    - GitHub fork: open your fork and use **Sync fork → Update branch**, then
      check that your fork's `main` matches the upstream tag.
    - Command line: `git fetch --tags && git checkout v1.2.3`.
-2. **Deploy.** It depends on the target:
-   - **Workers (default):** `npm run deploy` publishes the Worker built from this
-     checkout; the Deploy to Cloudflare button updates it from a repository push.
-   - **Pages:** let the Pages project rebuild from the
-     branch, or upload the build yourself with `npm run deploy:pages`.
-   - **Docker:** rebuild the image and recreate the container, keeping the data
-     volume:
-     ```bash
-     cd deploy/docker && docker compose up -d --build
-     ```
-   For all three, install the exact dependencies first:
+2. **Install the exact dependencies.**
    ```bash
    npm ci
    ```
-3. **Migrate, if the release notes ask for it.**
-   ```bash
-   npm run db:migrate:remote      # Workers or Pages: D1
-   ```
-   Docker keeps its own SQLite file and migrates it when the container starts,
-   so there is nothing to run there unless the release notes say otherwise.
-   Migrations are additive, so a release written against the previous schema
-   keeps working while you run them; still, run them before using new features.
+3. **Migrate, then deploy.** The order matters: a release can require a schema
+   change, and publishing code that asks for a column the database does not have
+   breaks every request until the migration runs.
+   - **Workers (default):** `npm run deploy` does both, in the right order. It
+     reads the D1 state first:
+     - database with a `schema_migrations` registry → applies the pending
+       migrations, then publishes the Worker;
+     - new database → publishes, then applies `db/schema.sql` and records the
+       baseline;
+     - database without a registry, or unreadable → **stops** with instructions
+       instead of guessing. For a first install on a project where D1 does not
+       exist yet, pass `--init-db`:
+       ```bash
+       npm run deploy -- --init-db
+       ```
+   - **Pages:** apply the migrations yourself first, then let the project rebuild
+     from the branch (or `npm run deploy:pages`):
+     ```bash
+     npm run db:migrate:remote
+     npm run deploy:pages
+     ```
+   - **Docker:** rebuild the image and recreate the container, keeping the data
+     volume. The SQLite file is migrated on start, before the server accepts
+     requests:
+     ```bash
+     cd deploy/docker && docker compose up -d --build
+     ```
 4. **Reload the app.** A tab left open on the old bundle shows a "reload"
    notice; after the reload, Settings → System reports the new version.
 
