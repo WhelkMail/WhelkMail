@@ -32,7 +32,9 @@ export function dateOf(email: Email, fallback = new Date()): string {
 
 export function bodyText(email: Email): string {
   if (email.text && email.text.trim()) {
-    return stripInvisible(decodeHtmlEntities(email.text))
+    // A real text/plain part: entities are literal text, so only invisible
+    // layout characters are removed, never HTML-decoded.
+    return stripInvisible(email.text)
   }
   if (email.html) {
     return stripHtml(email.html)
@@ -137,23 +139,33 @@ export function decodeHtmlEntities(text: string): string {
  * (for example after a template double-encoded `&amp;zwnj;`).
  */
 export function stripInvisible(text: string): string {
-  return text
-    .replace(/&(?:zwnj|zwj|lrm|rlm|shy|ZeroWidthSpace);/gi, '')
-    .replace(/&(?:nbsp|ensp|emsp|thinsp|hairsp);/gi, ' ')
-    .replace(
-      /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
-      '',
-    )
-    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+  return (
+    text
+      // Numeric entities that are invisible or a space are neutralised; any
+      // other numeric entity (e.g. `&#169;`) is left literal.
+      .replace(/&(#x[0-9a-f]+|#\d+);/gi, (match, body: string) => {
+        const hex = body[1] === 'x' || body[1] === 'X'
+        const code = hex ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10)
+        if (INVISIBLE_CODEPOINTS.has(code)) {
+          return ''
+        }
+        return isSpaceCodePoint(code) ? ' ' : match
+      })
+      .replace(/&(?:zwnj|zwj|lrm|rlm|shy|ZeroWidthSpace);/gi, '')
+      .replace(/&(?:nbsp|ensp|emsp|thinsp|hairsp);/gi, ' ')
+      .replace(/[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
+      .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+  )
 }
 
 /**
- * One-line preview text for the list. Decodes entities and drops the invisible
- * layout characters, which also remediates snippets stored before the parser
- * handled them (for example `&#847; &#8199;` repeated by image templates).
+ * One-line preview text for the list. Drops the invisible layout characters and
+ * the invisible/space entities, which also remediates snippets stored before
+ * the parser handled them (for example `&#847; &#8199;` from image templates)
+ * without decoding entities that are real text, like `&lt;` or `&amp;`.
  */
 export function cleanPreviewText(text: string): string {
-  return stripInvisible(decodeHtmlEntities(text))
+  return stripInvisible(text)
     .replace(/\s+/g, ' ')
     .trim()
 }

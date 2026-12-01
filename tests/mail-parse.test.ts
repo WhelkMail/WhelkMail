@@ -51,6 +51,23 @@ describe('mail parsing', () => {
     expect(text).toContain('& amici')
   })
 
+  it('keeps literal HTML entities in a text/plain message', async () => {
+    const email = await parseHeaders(
+      [
+        'From: mario@example.com',
+        'Subject: testo',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        'Il codice è &lt;script&gt;alert(1)&lt;/script&gt; e &amp; &#169;',
+      ].join('\r\n'),
+    )
+    const text = bodyText(email)
+    // A text/plain part must not be HTML-decoded.
+    expect(text).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(text).toContain('&amp;')
+    expect(text).toContain('&#169;')
+  })
+
   it('cleans a snippet stored before the parser handled the entities', () => {
     const legacy = '&#847;  &#8199; &#847;  &#8199; &zwnj; Anteprima'
     expect(cleanPreviewText(legacy)).toBe('Anteprima')
