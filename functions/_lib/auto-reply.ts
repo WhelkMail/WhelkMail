@@ -102,8 +102,11 @@ export async function processAutoReply(
     return 'skipped'
   }
   const now = Date.now()
+  // `unknown` counts as replied: the first answer may already have been
+  // delivered, so a second message from the same sender inside the cooldown
+  // must not trigger another reply.
   const cooldown = await env.DB.prepare(
-    "SELECT id FROM auto_reply_log WHERE account_id = ? AND lower(sender_email) = ? AND status = 'sent' AND created_at >= ? LIMIT 1",
+    "SELECT id FROM auto_reply_log WHERE account_id = ? AND lower(sender_email) = ? AND status IN ('sent', 'unknown') AND created_at >= ? LIMIT 1",
   )
     .bind(account.id, sender, new Date(now - SENDER_COOLDOWN_MS).toISOString())
     .first<{ id: string }>()

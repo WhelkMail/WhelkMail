@@ -10,6 +10,8 @@ export interface AutomationCursor {
   maxUid: number
   /** Highest UID whose automation (filters, forward, notify, cleanup) has run. */
   notifiedUid: number
+  /** Whether the cursor has been seeded for this folder yet. */
+  ready: boolean
 }
 
 export async function readAutomationCursor(
@@ -18,11 +20,15 @@ export async function readAutomationCursor(
   folder: Folder,
 ): Promise<AutomationCursor> {
   const row = await env.DB.prepare(
-    'SELECT max_uid, notified_uid FROM imap_sync WHERE account_id = ? AND folder = ?',
+    'SELECT max_uid, notified_uid, automation_ready FROM imap_sync WHERE account_id = ? AND folder = ?',
   )
     .bind(accountId, folder)
-    .first<{ max_uid: number; notified_uid: number }>()
-  return { maxUid: row?.max_uid ?? 0, notifiedUid: row?.notified_uid ?? 0 }
+    .first<{ max_uid: number; notified_uid: number; automation_ready: number }>()
+  return {
+    maxUid: row?.max_uid ?? 0,
+    notifiedUid: row?.notified_uid ?? 0,
+    ready: Boolean(row?.automation_ready),
+  }
 }
 
 export async function writeAutomationCursor(
@@ -105,19 +111,18 @@ export async function runFolderAutomation(
   await options.sync()
   const after = await readAutomationCursor(env, accountId, folder)
 
-  if (before.notifiedUid === 0) {
-    await writeAutomationCursor(env, accountId, folder, after.maxUid)
+  // Not yet established (the sync did not run or was locked): leave it to the
+  // sync that seeds the cursor.
+  if (!after.ready) {
     return
   }
-  if (after.maxUid <= before.notifiedUid) {
+  // When the cursor was just seeded during this sync, start from the seeded
+  // value so the first mirror (history/backfill) is not processed. Afterwards
+  // the value from before the sync is the lower bound, so messages the sync
+  // added are processed even if the UI synced them first.
+  const start = before.ready ? before.notifiedUid : after.notifiedUid
+  if (after.maxUid <= start) {
     return
   }
-  await drainPendingAutomations(
-    env,
-    accountId,
-    folder,
-    before.notifiedUid,
-    after.maxUid,
-    options.visit,
-  )
+  await drainPendingAutomations(env, accountId, folder, start, after.maxUid, options.visit)
 }

@@ -21,7 +21,8 @@ import {
   referenceIds,
   threadKeyFor,
 } from './mail/thread-key'
-import { archiveStorageCandidates, getImapArchiveStorage } from './storage'
+import { archiveStorageForDriver, getImapArchiveStorage } from './storage'
+import { archiveRemovalPlan } from './storage/purge-plan'
 import { recordCleanupFailures, type PurgeFailure } from './storage/cleanup-log'
 import { imapMessageId } from './mail/ids'
 import {
@@ -438,27 +439,39 @@ async function removeArchiveObjects(
     if (!row.archive_key) {
       continue
     }
+    const plan = archiveRemovalPlan(row.archive_driver)
     let error: unknown = null
-    let removed = false
-    // The object may have been written by the other backend: try the recorded
-    // driver first, then the remaining one.
-    for (const storage of archiveStorageCandidates(env, account, row.archive_driver)) {
+    let attempted = false
+    // A recorded driver is authoritative: only that backend is touched, so a
+    // delete that "succeeds" on the other backend (R2 is idempotent, Drive
+    // treats 404 as success) cannot hide an object left on the real one. An
+    // unknown/legacy driver is attempted on every backend instead.
+    for (const driver of plan.drivers) {
+      const storage = archiveStorageForDriver(env, account, driver)
+      if (!storage) {
+        continue
+      }
+      attempted = true
       try {
         await storage.remove(row.archive_key)
-        removed = true
-        break
       } catch (removeError) {
         error = removeError
       }
     }
-    if (removed) {
-      removedKeys.push(row.archive_key)
-    } else {
+    if (!attempted) {
       failures.push({
         driver: row.archive_driver ?? 'archive',
         key: row.archive_key,
-        error: error instanceof Error ? error.message : String(error ?? 'no archive backend'),
+        error: 'No archive backend is configured for this object',
       })
+    } else if (error) {
+      failures.push({
+        driver: row.archive_driver ?? 'archive',
+        key: row.archive_key,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    } else {
+      removedKeys.push(row.archive_key)
     }
   }
   if (removedKeys.length > 0) {
@@ -1118,7 +1131,7 @@ async function runSyncChunkLocked(
         // UIDs restart at 1 under the new UIDVALIDITY: the automation cursor is
         // reset too, otherwise a high old value would hide every new message.
         env.DB.prepare(
-          'UPDATE imap_sync SET notified_uid = 0 WHERE account_id = ? AND folder = ?',
+          'UPDATE imap_sync SET notified_uid = 0, automation_ready = 0 WHERE account_id = ? AND folder = ?',
         ).bind(account.id, folder),
       ])
       await env.DB.prepare(
@@ -1496,6 +1509,16 @@ async function runSyncChunkLocked(
       synced,
       lastSyncedAt: new Date().toISOString(),
     })
+
+    // Seed the automation cursor as soon as the folder is established, not on
+    // the first cron run: otherwise a message that arrives between the initial
+    // sync and the first cron is mistaken for history. `0` is a valid cursor
+    // (empty mailbox), hence the separate `automation_ready` flag.
+    await env.DB.prepare(
+      'UPDATE imap_sync SET automation_ready = 1, notified_uid = max_uid WHERE account_id = ? AND folder = ? AND automation_ready = 0',
+    )
+      .bind(account.id, folder)
+      .run()
   })
 
   console.log(

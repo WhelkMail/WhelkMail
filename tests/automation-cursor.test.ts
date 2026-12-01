@@ -26,13 +26,13 @@ afterEach(() => {
   database.close()
 })
 
-function seedSync(maxUid: number, notifiedUid: number): void {
+function seedSync(maxUid: number, notifiedUid: number, ready = 1): void {
   database
     .prepare(
-      `INSERT INTO imap_sync (account_id, folder, uid_validity, max_uid, notified_uid, min_uid, backfill_done, status, total, synced, last_synced_at, updated_at)
-       VALUES (?, ?, 1, ?, ?, 0, 1, 'done', 0, 0, NULL, ?)`,
+      `INSERT INTO imap_sync (account_id, folder, uid_validity, max_uid, notified_uid, automation_ready, min_uid, backfill_done, status, total, synced, last_synced_at, updated_at)
+       VALUES (?, ?, 1, ?, ?, ?, 0, 1, 'done', 0, 0, NULL, ?)`,
     )
-    .bind(accountId, folder, maxUid, notifiedUid, now)
+    .bind(accountId, folder, maxUid, notifiedUid, ready, now)
     .executeSync()
 }
 
@@ -40,6 +40,16 @@ function setMaxUid(maxUid: number): void {
   database
     .prepare('UPDATE imap_sync SET max_uid = ? WHERE account_id = ? AND folder = ?')
     .bind(maxUid, accountId, folder)
+    .executeSync()
+}
+
+/** What sync.ts does when it establishes a folder: seed the cursor at the top. */
+function establish(maxUid: number): void {
+  database
+    .prepare(
+      'UPDATE imap_sync SET max_uid = ?, notified_uid = ?, automation_ready = 1 WHERE account_id = ? AND folder = ?',
+    )
+    .bind(maxUid, maxUid, accountId, folder)
     .executeSync()
 }
 
@@ -99,12 +109,13 @@ describe('automation cursor', () => {
   })
 
   it('seeds a new mailbox without forwarding its history', async () => {
-    seedSync(0, 0)
+    seedSync(0, 0, 0)
     seedRange(1, 5)
     const visited: number[] = []
 
     await runFolderAutomation(env, accountId, folder, {
-      sync: async () => setMaxUid(5),
+      // sync.ts establishes the folder and seeds the cursor at its top.
+      sync: async () => establish(5),
       visit: async (row) => {
         visited.push(row.uid)
       },
@@ -114,15 +125,14 @@ describe('automation cursor', () => {
     expect((await readAutomationCursor(env, accountId, folder)).notifiedUid).toBe(5)
   })
 
-  it('seeds again after a UIDVALIDITY reset restarts the UIDs', async () => {
-    // sync.ts resets notified_uid to 0 together with max_uid; the new UIDs must
-    // not be compared against the old, high cursor.
-    seedSync(0, 0)
+  it('uses the seeded cursor as the lower bound when the sync establishes it', async () => {
+    seedSync(0, 0, 0)
     seedRange(1, 300)
     const visited: number[] = []
 
     await runFolderAutomation(env, accountId, folder, {
-      sync: async () => setMaxUid(300),
+      // UIDVALIDITY reset: sync re-mirrors history and re-seeds at 300.
+      sync: async () => establish(300),
       visit: async (row) => {
         visited.push(row.uid)
       },
@@ -130,6 +140,24 @@ describe('automation cursor', () => {
 
     expect(visited).toEqual([])
     expect((await readAutomationCursor(env, accountId, folder)).notifiedUid).toBe(300)
+  })
+
+  it('processes the first message into a mailbox that started empty', async () => {
+    // Established while empty: ready = 1, cursor = 0. The first message is new,
+    // not history, so it must be processed.
+    seedSync(0, 0, 1)
+    seedMessage(1)
+    const visited: number[] = []
+
+    await runFolderAutomation(env, accountId, folder, {
+      sync: async () => setMaxUid(1),
+      visit: async (row) => {
+        visited.push(row.uid)
+      },
+    })
+
+    expect(visited).toEqual([1])
+    expect((await readAutomationCursor(env, accountId, folder)).notifiedUid).toBe(1)
   })
 
   it('resumes from the last committed batch after a failure', async () => {

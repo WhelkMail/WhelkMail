@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { capFailures } from '../functions/_lib/storage/cleanup-log'
-import { planAccountPurge } from '../functions/_lib/storage/purge-plan'
+import { archiveRemovalPlan, planAccountPurge } from '../functions/_lib/storage/purge-plan'
 import { encodeImapPointer } from '../shared/relay-copy'
 
 describe('planAccountPurge', () => {
@@ -56,6 +56,21 @@ describe('planAccountPurge', () => {
     )
     expect(plan.copies.size).toBe(0)
     expect(plan.archives.size).toBe(0)
+  })
+})
+
+describe('archiveRemovalPlan', () => {
+  it('removes a known archive only from its recorded backend', () => {
+    // Touching the other backend would "succeed" (R2 deletes idempotently,
+    // Drive 404s) and hide an object still left on the real backend.
+    expect(archiveRemovalPlan('drive')).toEqual({ known: true, drivers: ['drive'] })
+    expect(archiveRemovalPlan('r2')).toEqual({ known: true, drivers: ['r2'] })
+  })
+
+  it('tries both backends for an unknown or legacy driver', () => {
+    expect(archiveRemovalPlan(null)).toEqual({ known: false, drivers: ['drive', 'r2'] })
+    expect(archiveRemovalPlan('archive').known).toBe(false)
+    expect(archiveRemovalPlan('archive').drivers).toEqual(['drive', 'r2'])
   })
 })
 

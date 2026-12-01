@@ -58,3 +58,26 @@ export function planAccountPurge(
 
   return plan
 }
+
+/**
+ * Which backends a single archived object must be removed from.
+ *
+ * A recorded driver is authoritative: removing only from that backend avoids a
+ * false positive, because deleting a missing key from the *other* backend also
+ * "succeeds" (R2 deletes idempotently, Drive treats 404 as success) and would
+ * drop the reference while the object is still on the real backend. Only an
+ * unknown/legacy driver is attempted on both.
+ */
+export interface ArchiveRemovalPlan {
+  known: boolean
+  drivers: Array<'r2' | 'drive'>
+}
+
+export function archiveRemovalPlan(
+  driver: string | null | undefined,
+): ArchiveRemovalPlan {
+  if (driver === 'r2' || driver === 'drive') {
+    return { known: true, drivers: [driver] }
+  }
+  return { known: false, drivers: [...LEGACY_ARCHIVE_DRIVERS] }
+}
