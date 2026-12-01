@@ -81,3 +81,26 @@ export function archiveRemovalPlan(
   }
   return { known: false, drivers: [...LEGACY_ARCHIVE_DRIVERS] }
 }
+
+/**
+ * Whether the reference may be dropped after attempting a removal.
+ *
+ * A known driver with no configured backend, or an unknown driver where one of
+ * the candidate backends is not available, must keep the reference: the object
+ * may still be there (a delete on the *other* backend "succeeds" for a missing
+ * key), so dropping it would lose track of the archived copy.
+ */
+export function archiveRemovalOutcome(input: {
+  known: boolean
+  attempted: boolean
+  unavailable: boolean
+  failed: boolean
+}): 'removed' | 'keep' {
+  if (!input.attempted || input.failed) {
+    return 'keep'
+  }
+  if (!input.known && input.unavailable) {
+    return 'keep'
+  }
+  return 'removed'
+}

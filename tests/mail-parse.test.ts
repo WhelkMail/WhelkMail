@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { aliasAddresses, bodyText, dateOf, parseHeaders, toMailbox, toMailboxes } from '../functions/_lib/mail/parse'
+import {
+  aliasAddresses,
+  bodyText,
+  cleanPreviewText,
+  dateOf,
+  parseHeaders,
+  toMailbox,
+  toMailboxes,
+} from '../functions/_lib/mail/parse'
 
 describe('mail parsing', () => {
   it('parses common headers', async () => {
@@ -20,6 +28,32 @@ describe('mail parsing', () => {
       { name: null, email: 'me@example.com' },
     ])
     expect(dateOf(email)).toBe('2026-01-01T10:00:00.000Z')
+  })
+
+  it('strips zero-width and numeric layout entities left by image templates', async () => {
+    const email = await parseHeaders(
+      [
+        'From: mario@example.com',
+        'Subject: immagine',
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        '<p>&zwnj; &#847; &#8199; &#8204; <img src="cid:logo"> &nbsp; Ciao&nbsp;mondo &amp; amici &#x200D;</p>',
+      ].join('\r\n'),
+    )
+    const text = bodyText(email)
+    expect(text).not.toMatch(/zwnj/i)
+    expect(text).not.toContain('&#')
+    expect(text).not.toContain('\u200c')
+    expect(text).not.toContain('\u034f')
+    expect(text).not.toContain('\u2007')
+    expect(text).toContain('Ciao')
+    expect(text).toContain('mondo')
+    expect(text).toContain('& amici')
+  })
+
+  it('cleans a snippet stored before the parser handled the entities', () => {
+    const legacy = '&#847;  &#8199; &#847;  &#8199; &zwnj; Anteprima'
+    expect(cleanPreviewText(legacy)).toBe('Anteprima')
   })
 
   it('falls back to a plain text version of HTML', async () => {

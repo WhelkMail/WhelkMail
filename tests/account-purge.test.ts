@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { capFailures } from '../functions/_lib/storage/cleanup-log'
-import { archiveRemovalPlan, planAccountPurge } from '../functions/_lib/storage/purge-plan'
+import {
+  archiveRemovalOutcome,
+  archiveRemovalPlan,
+  planAccountPurge,
+} from '../functions/_lib/storage/purge-plan'
 import { encodeImapPointer } from '../shared/relay-copy'
 
 describe('planAccountPurge', () => {
@@ -71,6 +75,31 @@ describe('archiveRemovalPlan', () => {
     expect(archiveRemovalPlan(null)).toEqual({ known: false, drivers: ['drive', 'r2'] })
     expect(archiveRemovalPlan('archive').known).toBe(false)
     expect(archiveRemovalPlan('archive').drivers).toEqual(['drive', 'r2'])
+  })
+})
+
+describe('archiveRemovalOutcome', () => {
+  it('drops the reference only when the recorded backend removed it', () => {
+    expect(
+      archiveRemovalOutcome({ known: true, attempted: true, unavailable: false, failed: false }),
+    ).toBe('removed')
+    expect(
+      archiveRemovalOutcome({ known: true, attempted: false, unavailable: true, failed: false }),
+    ).toBe('keep')
+    expect(
+      archiveRemovalOutcome({ known: true, attempted: true, unavailable: false, failed: true }),
+    ).toBe('keep')
+  })
+
+  it('keeps the reference for a legacy driver when one backend is unavailable', () => {
+    // The object may be on the backend that is not configured; a success on the
+    // available one does not prove it is gone.
+    expect(
+      archiveRemovalOutcome({ known: false, attempted: true, unavailable: true, failed: false }),
+    ).toBe('keep')
+    expect(
+      archiveRemovalOutcome({ known: false, attempted: true, unavailable: false, failed: false }),
+    ).toBe('removed')
   })
 })
 

@@ -22,12 +22,13 @@ import {
   threadKeyFor,
 } from './mail/thread-key'
 import { archiveStorageForDriver, getImapArchiveStorage } from './storage'
-import { archiveRemovalPlan } from './storage/purge-plan'
+import { archiveRemovalOutcome, archiveRemovalPlan } from './storage/purge-plan'
 import { recordCleanupFailures, type PurgeFailure } from './storage/cleanup-log'
 import { imapMessageId } from './mail/ids'
 import {
   aliasAddresses,
   bodyText,
+  cleanPreviewText,
   dateOf,
   parseFull,
   parseHeaders,
@@ -179,7 +180,9 @@ export function imapMessageSummary(row: ImapMessageRow, account: AccountRow): Me
     bcc: parseJson<Mailbox[]>(row.bcc_json, []),
     aliases: parseJson<string[]>(row.aliases_json ?? '[]', []),
     subject: row.subject,
-    snippet: row.snippet,
+    // Clean on read too, so snippets stored before the parser handled the
+    // invisible layout entities (`&zwnj;`, `&#847;`, `&#8199;`, …) render clean.
+    snippet: cleanPreviewText(row.snippet),
     date: row.sent_at,
     unread: Boolean(row.unread),
     hasAttachments: Boolean(row.has_attachments),
@@ -442,13 +445,16 @@ async function removeArchiveObjects(
     const plan = archiveRemovalPlan(row.archive_driver)
     let error: unknown = null
     let attempted = false
+    let unavailable = false
     // A recorded driver is authoritative: only that backend is touched, so a
     // delete that "succeeds" on the other backend (R2 is idempotent, Drive
     // treats 404 as success) cannot hide an object left on the real one. An
-    // unknown/legacy driver is attempted on every backend instead.
+    // unknown/legacy driver is attempted on every backend, and the reference is
+    // kept if any of them is unavailable.
     for (const driver of plan.drivers) {
       const storage = archiveStorageForDriver(env, account, driver)
       if (!storage) {
+        unavailable = true
         continue
       }
       attempted = true
@@ -458,20 +464,25 @@ async function removeArchiveObjects(
         error = removeError
       }
     }
-    if (!attempted) {
-      failures.push({
-        driver: row.archive_driver ?? 'archive',
-        key: row.archive_key,
-        error: 'No archive backend is configured for this object',
-      })
-    } else if (error) {
-      failures.push({
-        driver: row.archive_driver ?? 'archive',
-        key: row.archive_key,
-        error: error instanceof Error ? error.message : String(error),
-      })
-    } else {
+    const outcome = archiveRemovalOutcome({
+      known: plan.known,
+      attempted,
+      unavailable,
+      failed: error !== null,
+    })
+    if (outcome === 'removed') {
       removedKeys.push(row.archive_key)
+    } else {
+      failures.push({
+        driver: row.archive_driver ?? 'archive',
+        key: row.archive_key,
+        error:
+          error instanceof Error
+            ? error.message
+            : unavailable
+              ? 'An archive backend is not available; keeping the reference'
+              : 'No archive backend is configured for this object',
+      })
     }
   }
   if (removedKeys.length > 0) {
