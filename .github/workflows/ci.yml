@@ -75,6 +75,22 @@ jobs:
       - name: Build every target
         run: npm run build:all
 
+      # Exercised against a real local D1: bootstrap a database, record the
+      # baseline, then prove a second run has nothing left to do.
+      - name: D1 migrations are idempotent
+        run: |
+          # wrangler needs the workerd binary for --local; skip where npm did not
+          # install the platform build instead of failing the whole pipeline.
+          if ! ls node_modules/@cloudflare/workerd-*/bin/workerd >/dev/null 2>&1; then
+            echo "workerd unavailable on this platform: skipping the local D1 check"
+            exit 0
+          fi
+          npx wrangler d1 execute mail-client --local --file=./db/schema.sql
+          node scripts/migrate.mjs local --mark-applied
+          output=$(node scripts/migrate.mjs local)
+          echo "$output"
+          echo "$output" | grep -q "nothing to apply"
+
   docker:
     runs-on: ubuntu-latest
     steps:
