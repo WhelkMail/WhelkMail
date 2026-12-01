@@ -4,7 +4,7 @@
   "author": "mlzog",
   "license": "MIT",
   "private": true,
-  "version": "1.6.1",
+  "version": "1.6.2",
   "type": "module",
   "cloudflare": {
     "bindings": {
