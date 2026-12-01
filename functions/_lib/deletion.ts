@@ -111,9 +111,19 @@ export async function purgeAccountStorage(env: Env, account: AccountRow): Promis
     )
       .bind(account.id)
       .all<{ archive_key: string | null; archive_driver: string | null }>()
+    // The independent index still knows about archives whose mirror row was
+    // already pruned, so an account purge removes every stored object.
+    const indexed = await env.DB.prepare(
+      'SELECT storage_driver, storage_key FROM archived_messages WHERE account_id = ?',
+    )
+      .bind(account.id)
+      .all<{ storage_driver: string; storage_key: string }>()
     plan = planAccountPurge(
       messages.results.map((row) => ({ driver: row.storage_driver, key: row.storage_key })),
-      archived.results.map((row) => ({ driver: row.archive_driver, key: row.archive_key })),
+      [
+        ...archived.results.map((row) => ({ driver: row.archive_driver, key: row.archive_key })),
+        ...indexed.results.map((row) => ({ driver: row.storage_driver, key: row.storage_key })),
+      ],
     )
   } catch (error) {
     // Without the rows we cannot know what to clean: fail loudly so the account

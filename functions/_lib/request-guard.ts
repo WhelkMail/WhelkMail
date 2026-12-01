@@ -1,3 +1,4 @@
+import { tokenKeyProblem } from '../../shared/token-key'
 import { readCookie, verifySession } from './crypto'
 import type { Env } from './env'
 import { fail } from './http'
@@ -26,6 +27,28 @@ export const SECURITY_HEADERS: Record<string, string> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'",
+}
+
+/**
+ * A 503 when `TOKEN_ENC_KEY` is missing or malformed, or null when it is usable.
+ *
+ * Workers and Pages have no startup hook, so — like the password policy — this
+ * has to be enforced on the request path. Health stays reachable for monitoring.
+ */
+export function tokenKeyGuard(env: Env, pathname: string): Response | null {
+  if (pathname === '/api/health') {
+    return null
+  }
+  const problem = tokenKeyProblem(env.TOKEN_ENC_KEY)
+  if (!problem) {
+    return null
+  }
+  return fail(
+    'WhelkMail is not configured: TOKEN_ENC_KEY is missing or invalid',
+    503,
+    problem,
+    'token_key_invalid',
+  )
 }
 
 export function withSecurityHeaders(response: Response): Response {

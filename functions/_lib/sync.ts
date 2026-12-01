@@ -11,8 +11,9 @@ import type { PageCursor } from '../../shared/paging'
 import type { ImapConnection, ImapHeader } from './imap/client'
 import { MISSING_FOLDER, withImap, resolveFolderName } from './mail/imap'
 import { applyFilters } from './filters'
-import { processAutoReply } from './auto-reply'
-import { archiveUpdateStatement } from './mail/archive-update'
+import { autoReplyConfig } from './auto-reply'
+import { enqueueAutomationTask } from './automation-tasks'
+import { archiveIndexStatement, archiveUpdateStatement } from './mail/archive-update'
 import {
   isReplySubject,
   normalizeMessageId,
@@ -432,6 +433,7 @@ async function removeArchiveObjects(
   rows: ArchiveRow[],
 ): Promise<void> {
   const failures: PurgeFailure[] = []
+  const removedKeys: string[] = []
   for (const row of rows) {
     if (!row.archive_key) {
       continue
@@ -449,13 +451,26 @@ async function removeArchiveObjects(
         error = removeError
       }
     }
-    if (!removed) {
+    if (removed) {
+      removedKeys.push(row.archive_key)
+    } else {
       failures.push({
         driver: row.archive_driver ?? 'archive',
         key: row.archive_key,
         error: error instanceof Error ? error.message : String(error ?? 'no archive backend'),
       })
     }
+  }
+  if (removedKeys.length > 0) {
+    // Drop the index rows only for objects that are actually gone; a failed
+    // removal stays in the index so an account purge can retry it.
+    const statements: D1PreparedStatement[] = removedKeys.map((key) =>
+      env.DB.prepare('DELETE FROM archived_messages WHERE account_id = ? AND storage_key = ?').bind(
+        account.id,
+        key,
+      ),
+    )
+    await env.DB.batch(statements).catch(() => undefined)
   }
   if (failures.length > 0) {
     await recordCleanupFailures(env, account, failures).catch(() => undefined)
@@ -1279,11 +1294,18 @@ async function runSyncChunkLocked(
         // client syncs first, the vacation responder would never run. Handle new
         // inbox mail here as well; the auto_reply_log unique key prevents doubles.
         if (folder === 'inbox' && phase === 'new' && !isInitialSync) {
-          for (const item of parsed) {
-            try {
-              await processAutoReply(env, account, item.row)
-            } catch (error) {
-              console.error('[auto-reply] failed', error)
+          const autoReplyEnabled = Boolean(
+            (await autoReplyConfig(env, account).catch(() => null))?.enabled,
+          )
+          if (autoReplyEnabled) {
+            // Queued rather than sent here: the durable queue retries a failure
+            // and never repeats a possibly-delivered reply.
+            for (const item of parsed) {
+              await enqueueAutomationTask(env, {
+                accountId: account.id,
+                messageId: item.id,
+                kind: 'auto_reply',
+              })
             }
           }
         }
@@ -1309,6 +1331,12 @@ async function runSyncChunkLocked(
             const stored = await archiveStorage.put(key, bytes, 'message/rfc822')
             updates.push(
               archiveUpdateStatement(env, {
+                id: item.id,
+                key: stored.key,
+                driver: archiveStorage.driver,
+              }),
+              archiveIndexStatement(env, {
+                accountId: account.id,
                 id: item.id,
                 key: stored.key,
                 driver: archiveStorage.driver,
@@ -1354,10 +1382,16 @@ async function runSyncChunkLocked(
           const stored = await archiveStorage.put(key, bytes, 'message/rfc822')
           updates.push(
             archiveUpdateStatement(env, {
-                id: item.id,
-                key: stored.key,
-                driver: archiveStorage.driver,
-              }),
+              id: item.id,
+              key: stored.key,
+              driver: archiveStorage.driver,
+            }),
+            archiveIndexStatement(env, {
+              accountId: account.id,
+              id: item.id,
+              key: stored.key,
+              driver: archiveStorage.driver,
+            }),
           )
         } catch {
           // Retry on the next sync.

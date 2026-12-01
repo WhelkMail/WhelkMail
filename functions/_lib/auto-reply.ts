@@ -3,6 +3,7 @@ import type { Env } from './env'
 import { appendToSent } from './mail/imap'
 import { sendWithAccount } from './mail/smtp'
 import { buildMime } from './mime'
+import { SmtpError } from './smtp/client'
 
 /** Wait at most this long before replying to the same sender again. */
 const SENDER_COOLDOWN_MS = 24 * 60 * 60 * 1000
@@ -74,7 +75,7 @@ export async function processAutoReply(
   env: Env,
   account: AccountRow,
   row: MessageRowLike,
-): Promise<'sent' | 'skipped' | 'error'> {
+): Promise<'sent' | 'skipped' | 'error' | 'unknown'> {
   if (account.kind !== 'imap' || row.folder !== 'inbox') {
     return 'skipped'
   }
@@ -110,15 +111,33 @@ export async function processAutoReply(
     return 'skipped'
   }
 
-  const logId = crypto.randomUUID()
-  const createdAt = new Date(now).toISOString()
-  const claimed = await env.DB.prepare(
-    'INSERT OR IGNORE INTO auto_reply_log (id, account_id, message_id, sender_email, status, error, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+  // A previous attempt may have failed (definite error) and is retried by the
+  // automation queue. `sent` and `unknown` are terminal: never reply twice.
+  const existing = await env.DB.prepare(
+    'SELECT id, status FROM auto_reply_log WHERE account_id = ? AND message_id = ?',
   )
-    .bind(logId, account.id, messageId, sender, 'pending', createdAt)
-    .run()
-  if (!claimed.meta.changes) {
-    return 'skipped'
+    .bind(account.id, messageId)
+    .first<{ id: string; status: string }>()
+  if (existing?.status === 'sent') {
+    return 'sent'
+  }
+  if (existing?.status === 'unknown') {
+    return 'unknown'
+  }
+  const logId = existing?.id ?? crypto.randomUUID()
+  const createdAt = new Date(now).toISOString()
+  if (existing) {
+    await env.DB.prepare(
+      "UPDATE auto_reply_log SET status = 'pending', error = NULL, created_at = ? WHERE id = ?",
+    )
+      .bind(createdAt, logId)
+      .run()
+  } else {
+    await env.DB.prepare(
+      'INSERT INTO auto_reply_log (id, account_id, message_id, sender_email, status, error, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+    )
+      .bind(logId, account.id, messageId, sender, 'pending', createdAt)
+      .run()
   }
 
   const body = config.body.trim() || DEFAULT_BODY
@@ -152,10 +171,15 @@ export async function processAutoReply(
       .run()
     return 'sent'
   } catch (error) {
+    const unknown = error instanceof SmtpError && error.unknownOutcome === true
     await env.DB.prepare('UPDATE auto_reply_log SET status = ?, error = ? WHERE id = ?')
-      .bind('error', error instanceof Error ? error.message : String(error), logId)
+      .bind(
+        unknown ? 'unknown' : 'error',
+        error instanceof Error ? error.message : String(error),
+        logId,
+      )
       .run()
       .catch(() => undefined)
-    return 'error'
+    return unknown ? 'unknown' : 'error'
   }
 }

@@ -322,8 +322,10 @@ export class SmtpConnection {
       .split('\r\n')
       .map((line) => (line.startsWith('.') ? `.${line}` : line))
       .join('\r\n')
-    await this.writer.write(encoder.encode(`${stuffed}\r\n.\r\n`))
+    // From the moment the body write starts, a failure (timeout, closed socket)
+    // cannot prove the server did not receive it, so the outcome is unknown.
     this.bodySent = true
+    await this.writer.write(encoder.encode(`${stuffed}\r\n.\r\n`))
     await this.expect([250], 'Message body')
   }
 

@@ -4,6 +4,7 @@ import { loadRaw } from './mail/load'
 import { bodyText, parseFull, toMailbox } from './mail/parse'
 import { sendWithAccount } from './mail/smtp'
 import { buildMime } from './mime'
+import { SmtpError } from './smtp/client'
 import type { ImapMessageRow } from './sync'
 
 const decoder = new TextDecoder()
@@ -49,6 +50,10 @@ export async function forwardFilteredMessage(
     .first<{ status: string }>()
   if (existing?.status === 'sent') {
     return 'sent'
+  }
+  // A possibly-delivered forward must never be sent again.
+  if (existing?.status === 'unknown') {
+    return 'unknown'
   }
 
   try {
@@ -102,14 +107,15 @@ export async function forwardFilteredMessage(
     await logForward(env, filterId, account.id, message.id, 'sent')
     return 'sent'
   } catch (error) {
+    const unknown = error instanceof SmtpError && error.unknownOutcome === true
     await logForward(
       env,
       filterId,
       account.id,
       message.id,
-      'failed',
+      unknown ? 'unknown' : 'failed',
       error instanceof Error ? error.message : String(error),
     )
-    return 'failed'
+    return unknown ? 'unknown' : 'failed'
   }
 }

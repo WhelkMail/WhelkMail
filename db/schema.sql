@@ -320,6 +320,48 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 
 CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states (expires_at);
 
+-- Independent index of archived message bodies. The storage reference must
+-- survive the deletion of the IMAP mirror row (retention, prune after a folder
+-- move, a UIDVALIDITY reset) so an archived copy stays traceable and an account
+-- purge can still remove every object.
+CREATE TABLE IF NOT EXISTS archived_messages (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  original_message_id TEXT NOT NULL,
+  message_id TEXT,
+  subject TEXT,
+  from_email TEXT,
+  sent_at TEXT,
+  storage_driver TEXT NOT NULL,
+  storage_key TEXT NOT NULL,
+  archived_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'stored'
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_archived_messages_object ON archived_messages (account_id, storage_key);
+CREATE INDEX IF NOT EXISTS idx_archived_messages_account ON archived_messages (account_id);
+
+-- Durable queue of the side effects that follow a new message (forward, auto
+-- reply), so a failed or interrupted automation is retried with backoff and a
+-- possibly-delivered send is not retried. The row is claimed atomically before
+-- the work starts.
+CREATE TABLE IF NOT EXISTS automation_tasks (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_automation_tasks_key ON automation_tasks (account_id, message_id, kind, target);
+CREATE INDEX IF NOT EXISTS idx_automation_tasks_due ON automation_tasks (status, next_attempt_at);
+
 -- Registry of applied migrations (scripts/migrate.mjs).
 -- A database created from this file already contains every migration of this
 -- release: `npm run db:local` / `db:remote` apply the schema and then record the

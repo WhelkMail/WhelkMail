@@ -88,8 +88,12 @@ const CLEAR_STATEMENTS = [
   'DELETE FROM forward_log',
   'DELETE FROM deletion_log',
   'DELETE FROM auto_reply_log',
+  'DELETE FROM automation_tasks',
   'DELETE FROM storage_cleanup_log',
   'DELETE FROM messages',
+  // `archived_messages` is deliberately not cleared: the archive objects stay
+  // in place, and this index is what keeps their references after the mirror is
+  // rebuilt. Clearing it would orphan every archived body.
 ]
 
 export type ConfigRow = Record<string, unknown>

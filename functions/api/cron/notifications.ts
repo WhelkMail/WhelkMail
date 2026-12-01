@@ -6,10 +6,10 @@ import type { Env } from '../../_lib/env'
 import { cleanupBodyCache } from '../../_lib/body-cache'
 import { pruneMirroredMetadata } from '../../_lib/retention'
 import { runFolderAutomation } from '../../_lib/automation'
+import { autoReplyConfig } from '../../_lib/auto-reply'
+import { drainAutomationTasks, enqueueAutomationTask } from '../../_lib/automation-tasks'
 import { cleanupExpiredAuth } from '../../_lib/crypto'
 import { applyFilters } from '../../_lib/filters'
-import { processAutoReply } from '../../_lib/auto-reply'
-import { forwardFilteredMessage } from '../../_lib/forward'
 import { fail, json } from '../../_lib/http'
 import { pushConfigured, sendWebPush, type PushSubscriptionRecord } from '../../_lib/push'
 import {
@@ -62,10 +62,6 @@ export async function runScheduledTasks(
   const prefRows = await env.DB.prepare('SELECT * FROM push_prefs').all<PushPrefsRow>()
   const prefs = new Map(prefRows.results.map((row) => [row.account_id, row]))
   const accounts = await listAccountRows(env)
-  const forwardingFilters = await env.DB.prepare(
-    "SELECT id FROM filters WHERE enabled = 1 AND forward_to_json <> '[]'",
-  ).all<{ id: string }>()
-  const hasForwarding = forwardingFilters.results.length > 0
   const gone = new Set<string>()
   let sent = 0
   let forwarded = 0
@@ -78,6 +74,15 @@ export async function runScheduledTasks(
     const pref = prefs.get(account.id)
     const notifyEnabled = pref ? Boolean(pref.enabled) : true
     const pushFolders = new Set<Folder>(pref ? parseFolders(pref.folders_json) : ['inbox'])
+    // Forwarding filters can be scoped to one account (or global); only an
+    // applicable filter makes this account's inbox mandatory.
+    const forwardingFilter = await env.DB.prepare(
+      "SELECT id FROM filters WHERE enabled = 1 AND forward_to_json <> '[]' AND (account_id = ? OR account_id = '') LIMIT 1",
+    )
+      .bind(account.id)
+      .first<{ id: string }>()
+    const hasForwarding = Boolean(forwardingFilter)
+    const autoReplyEnabled = Boolean((await autoReplyConfig(env, account).catch(() => null))?.enabled)
     // Work that produces a notification, a forward or a provider cleanup must
     // run every minute; the plain automatic sync follows the account interval.
     const requiredFolders = new Set<Folder>()
@@ -86,7 +91,7 @@ export async function runScheduledTasks(
         requiredFolders.add(folder)
       }
     }
-    if (hasForwarding || account.delete_after_archive) {
+    if (hasForwarding || account.delete_after_archive || autoReplyEnabled) {
       requiredFolders.add('inbox')
     }
     const autoFolders = new Set<Folder>()
@@ -126,24 +131,24 @@ export async function runScheduledTasks(
         // too, so sent, drafts and trash are labelled like the inbox.
         const forwards = await applyFilters(env, account.id, [summary])
 
-        // Labelling runs everywhere, forwarding only on incoming mail.
+        // Labelling runs everywhere; the side effects that send externally go
+        // through the durable queue so a failure is retried with backoff and a
+        // possibly-delivered send is not repeated.
         if (folder === 'inbox') {
           for (const match of forwards) {
-            const result = await forwardFilteredMessage(
-              env,
-              account,
-              match.filterId,
-              match.forwardTo,
-              row,
-            )
-            if (result === 'sent') {
-              forwarded += 1
-            }
+            await enqueueAutomationTask(env, {
+              accountId: account.id,
+              messageId: row.id,
+              kind: 'forward',
+              target: match.filterId,
+            })
           }
-          try {
-            await processAutoReply(env, account, row)
-          } catch (error) {
-            console.error('[auto-reply] failed', error)
+          if (autoReplyEnabled) {
+            await enqueueAutomationTask(env, {
+              accountId: account.id,
+              messageId: row.id,
+              kind: 'auto_reply',
+            })
           }
         }
 
@@ -214,6 +219,18 @@ export async function runScheduledTasks(
         }
       }
     }
+  }
+
+  // Run the queued forwards and auto replies (this run and any retry that is
+  // due), so a message whose send failed is not left behind.
+  const drained = await drainAutomationTasks(env).catch((error) => {
+    console.error(
+      `[automation] queue drain failed: ${error instanceof Error ? error.message : error}`,
+    )
+    return null
+  })
+  if (drained) {
+    forwarded += drained.forwarded
   }
 
   await cleanupBodyCache(env).catch(() => undefined)

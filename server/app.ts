@@ -1,7 +1,12 @@
 import type { Env } from '../functions/_lib/env'
 import { fail, HttpError } from '../functions/_lib/http'
 import { passwordGuard } from '../functions/_lib/password-guard'
-import { originGuard, sessionGuard, withSecurityHeaders } from '../functions/_lib/request-guard'
+import {
+  originGuard,
+  sessionGuard,
+  tokenKeyGuard,
+  withSecurityHeaders,
+} from '../functions/_lib/request-guard'
 import { allowedMethods, handlerFor, matchRoute } from './router'
 import type { ApiContext, AppRuntime, ApiHandler } from './types'
 
@@ -24,6 +29,11 @@ export async function handleRequest(
     const blocked = passwordGuard(env, url.pathname)
     if (blocked) {
       return withSecurityHeaders(blocked)
+    }
+
+    const misconfiguredKey = tokenKeyGuard(env, url.pathname)
+    if (misconfiguredKey) {
+      return withSecurityHeaders(misconfiguredKey)
     }
 
     const unauthorized = await sessionGuard(request, env)

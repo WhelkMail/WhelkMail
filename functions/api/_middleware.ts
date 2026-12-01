@@ -1,7 +1,12 @@
 import type { Env } from '../_lib/env'
 import { fail, HttpError } from '../_lib/http'
 import { passwordGuard } from '../_lib/password-guard'
-import { originGuard, sessionGuard, withSecurityHeaders } from '../_lib/request-guard'
+import {
+  originGuard,
+  sessionGuard,
+  tokenKeyGuard,
+  withSecurityHeaders,
+} from '../_lib/request-guard'
 import { registerWorkersSockets } from '../../server/adapters/sockets/workers'
 
 // Pages keeps its native file routing, so this middleware is the place where
@@ -18,6 +23,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     const blocked = passwordGuard(context.env, url.pathname)
     if (blocked) {
       return withSecurityHeaders(blocked)
+    }
+
+    const misconfiguredKey = tokenKeyGuard(context.env, url.pathname)
+    if (misconfiguredKey) {
+      return withSecurityHeaders(misconfiguredKey)
     }
 
     const unauthorized = await sessionGuard(request, context.env)

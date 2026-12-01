@@ -375,6 +375,8 @@ export const onRequestDelete: PagesFunction<Env> = async (context) => {
     context.env.DB.prepare('DELETE FROM deletion_log WHERE account_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM push_prefs WHERE account_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM messages WHERE account_id = ?').bind(id),
+    context.env.DB.prepare('DELETE FROM archived_messages WHERE account_id = ?').bind(id),
+    context.env.DB.prepare('DELETE FROM automation_tasks WHERE account_id = ?').bind(id),
     context.env.DB.prepare('UPDATE accounts SET sent_copy_account_id = NULL WHERE sent_copy_account_id = ?').bind(id),
     context.env.DB.prepare('UPDATE accounts SET reply_account_id = NULL WHERE reply_account_id = ?').bind(id),
     context.env.DB.prepare('DELETE FROM accounts WHERE id = ?').bind(id),

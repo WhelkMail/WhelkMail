@@ -14,7 +14,18 @@ export default {
       fetch(`${base}/api/cron/notifications`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${env.CRON_SECRET}` },
-      }).then(() => undefined),
+      })
+        .then((response) => {
+          // A 401 or 500 does not reject the promise: surface it instead of
+          // letting the cron fail silently.
+          if (!response.ok) {
+            console.warn(`[cron] notifications returned ${response.status}`)
+          }
+          return undefined
+        })
+        .catch((error) => {
+          console.error('[cron] notification request failed', error)
+        }),
     )
   },
   async fetch(): Promise<Response> {

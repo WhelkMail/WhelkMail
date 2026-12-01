@@ -257,25 +257,45 @@ export async function createTwoFactorChallenge(env: Env): Promise<string> {
   return `${toBase64Url(encoder.encode(payload))}.${signature}`
 }
 
-export async function verifyTwoFactorChallenge(env: Env, challenge: string): Promise<boolean> {
+async function readTwoFactorChallenge(
+  env: Env,
+  challenge: string,
+): Promise<{ nonce: string; expires: number } | null> {
   const [encoded, signature] = challenge.split('.')
   if (!encoded || !signature) {
-    return false
+    return null
   }
   let payload = ''
   try {
     payload = decoder.decode(fromBase64Url(encoded))
   } catch {
-    return false
+    return null
   }
   const expected = await sign(env, payload)
   if (!safeEqual(signature, expected)) {
-    return false
+    return null
   }
   const [prefix, expiresPart, nonce] = payload.split(':')
   const expires = Number(expiresPart)
+  if (prefix !== '2fa' || !nonce || !Number.isFinite(expires)) {
+    return null
+  }
+  return { nonce, expires }
+}
+
+/** Validate the challenge signature and expiry without consuming it. */
+export async function checkTwoFactorChallenge(env: Env, challenge: string): Promise<boolean> {
+  const parsed = await readTwoFactorChallenge(env, challenge)
+  return parsed !== null && parsed.expires >= Math.floor(Date.now() / 1000)
+}
+
+export async function verifyTwoFactorChallenge(env: Env, challenge: string): Promise<boolean> {
+  const parsed = await readTwoFactorChallenge(env, challenge)
+  if (!parsed) {
+    return false
+  }
   const now = Math.floor(Date.now() / 1000)
-  if (prefix !== '2fa' || !nonce || !Number.isFinite(expires) || expires < now) {
+  if (parsed.expires < now) {
     return false
   }
   // Consume the stored nonce atomically: only one request can redeem it.
@@ -283,7 +303,7 @@ export async function verifyTwoFactorChallenge(env: Env, challenge: string): Pro
     `UPDATE oauth_states SET used = 1
       WHERE state_hash = ? AND kind = '2fa' AND used = 0 AND expires_at > ?`,
   )
-    .bind(await sha256Hex(nonce), now)
+    .bind(await sha256Hex(parsed.nonce), now)
     .run()
   return changesOf(result) === 1
 }
@@ -320,11 +340,12 @@ export async function consumeOAuthState(
   if (!row) {
     return null
   }
-  // Consume atomically: two concurrent callbacks must not both see used = 0.
+  // Consume atomically and re-check the conditions the SELECT relied on, so a
+  // state that expired (or changed kind) between the two queries is not used.
   const consumed = await env.DB.prepare(
-    'UPDATE oauth_states SET used = 1 WHERE state_hash = ? AND used = 0',
+    'UPDATE oauth_states SET used = 1 WHERE state_hash = ? AND kind = ? AND used = 0 AND expires_at > ?',
   )
-    .bind(stateHash)
+    .bind(stateHash, kind, now)
     .run()
   if (changesOf(consumed) !== 1) {
     return null
