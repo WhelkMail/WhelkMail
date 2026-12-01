@@ -106,6 +106,7 @@ export class ImapConnection {
   private buffered = 0
   private tagCounter = 0
   private commandTimeoutMs: number
+  private capabilities: Set<string> | null = null
 
   constructor(socket: ImapSocketLike, commandTimeoutMs = COMMAND_TIMEOUT_MS) {
     this.socket = socket
@@ -417,6 +418,22 @@ export class ImapConnection {
       .filter((value) => Number.isFinite(value))
   }
 
+  /** UIDs currently flagged `\Deleted` in the selected mailbox. */
+  async searchDeletedUids(): Promise<number[]> {
+    const { parts } = await this.command('UID SEARCH DELETED')
+    const line = parts.map((part) => part.line).find((item) => item.startsWith('* SEARCH'))
+    if (!line) {
+      return []
+    }
+    return line
+      .slice('* SEARCH'.length)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(Number)
+      .filter((value) => Number.isFinite(value))
+  }
+
   async searchRecentUids(limit: number, uidNext: number | null): Promise<number[]> {
     if (uidNext !== null && uidNext > 1) {
       const window = Math.max(limit * 4, 100)
@@ -542,10 +559,70 @@ export class ImapConnection {
     }
     const set = uids.join(',')
     await this.command(`UID STORE ${set} +FLAGS (\\Deleted)`)
-    try {
+    if (await this.supportsUidPlus()) {
       await this.command(`UID EXPUNGE ${set}`)
+      return
+    }
+    await this.expungeOnly(uids)
+  }
+
+  /** UID EXPUNGE comes from UIDPLUS; not every server advertises it. */
+  private async supportsUidPlus(): Promise<boolean> {
+    try {
+      return (await this.loadCapabilities()).has('UIDPLUS')
     } catch {
+      // Cannot prove support: use the safe path rather than a plain EXPUNGE.
+      return false
+    }
+  }
+
+  private async loadCapabilities(): Promise<Set<string>> {
+    if (this.capabilities) {
+      return this.capabilities
+    }
+    const { parts } = await this.command('CAPABILITY')
+    const capabilities = new Set<string>()
+    for (const part of parts) {
+      const match = part.line.match(/^\* CAPABILITY (.+)$/i)
+      if (!match) {
+        continue
+      }
+      for (const token of match[1].trim().split(/\s+/)) {
+        if (token) {
+          capabilities.add(token.toUpperCase())
+        }
+      }
+    }
+    this.capabilities = capabilities
+    return capabilities
+  }
+
+  /**
+   * Expunge only the given UIDs on a server without UIDPLUS.
+   *
+   * A plain `EXPUNGE` removes *every* message already flagged `\Deleted` in the
+   * mailbox, including messages another client marked but did not expunge yet.
+   * To avoid destroying those, clear their flag first, expunge (which now only
+   * removes ours), then restore it. This is best effort: a message flagged by
+   * another client in the tiny window between the search and the EXPUNGE can
+   * still be lost, but that is far safer than an unconditional global EXPUNGE.
+   */
+  private async expungeOnly(uids: number[]): Promise<void> {
+    const target = new Set(uids)
+    const deleted = (await this.searchDeletedUids()).filter((uid) => !target.has(uid))
+    if (deleted.length > 0) {
+      await this.command(`UID STORE ${deleted.join(',')} -FLAGS (\\Deleted)`)
+    }
+    try {
       await this.command('EXPUNGE')
+    } finally {
+      if (deleted.length > 0) {
+        // Restore even if the EXPUNGE failed: otherwise the messages the user
+        // marked in another client silently lose their \Deleted state.
+        await this.command(`UID STORE ${deleted.join(',')} +FLAGS (\\Deleted)`).catch(
+          () => undefined,
+        )
+      }
     }
   }
 

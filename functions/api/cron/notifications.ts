@@ -5,6 +5,7 @@ import { deleteArchivedMessage } from '../../_lib/deletion'
 import type { Env } from '../../_lib/env'
 import { cleanupBodyCache } from '../../_lib/body-cache'
 import { pruneMirroredMetadata } from '../../_lib/retention'
+import { runFolderAutomation } from '../../_lib/automation'
 import { applyFilters } from '../../_lib/filters'
 import { processAutoReply } from '../../_lib/auto-reply'
 import { forwardFilteredMessage } from '../../_lib/forward'
@@ -112,36 +113,7 @@ export async function runScheduledTasks(
       if (!requiredFolders.has(folder) && !autoDue) {
         continue
       }
-      const previous = await env.DB.prepare(
-        'SELECT max_uid FROM imap_sync WHERE account_id = ? AND folder = ?',
-      )
-        .bind(account.id, folder)
-        .first<{ max_uid: number }>()
-      const previousMax = previous?.max_uid ?? 0
-
-      try {
-        await runSyncChunk(env, account, folder)
-      } catch (error) {
-        await markSyncError(
-          env,
-          account.id,
-          folder,
-          error instanceof Error ? error.message : String(error),
-        )
-        continue
-      }
-
-      if (previousMax === 0) {
-        continue
-      }
-
-      const fresh = await env.DB.prepare(
-        'SELECT * FROM imap_messages WHERE account_id = ? AND folder = ? AND uid > ? ORDER BY uid ASC LIMIT 20',
-      )
-        .bind(account.id, folder, previousMax)
-        .all<ImapMessageRow>()
-
-      for (const row of fresh.results) {
+      const visit = async (row: ImapMessageRow): Promise<void> => {
         const summary = imapMessageSummary(row, account)
         const existingLabels = await env.DB.prepare(
           'SELECT label_id FROM message_labels WHERE message_id = ?',
@@ -208,6 +180,20 @@ export async function runScheduledTasks(
             }
           }
         }
+      }
+
+      try {
+        await runFolderAutomation(env, account.id, folder, {
+          sync: () => runSyncChunk(env, account, folder),
+          visit,
+        })
+      } catch (error) {
+        await markSyncError(
+          env,
+          account.id,
+          folder,
+          error instanceof Error ? error.message : String(error),
+        )
       }
     }
 

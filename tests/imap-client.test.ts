@@ -154,6 +154,65 @@ describe('IMAP connection', () => {
   })
 })
 
+describe('IMAP delete', () => {
+  function commandsOf(state: { sent: string[] }): string[] {
+    return state.sent.map((line) => line.replace(/^\S+ /, ''))
+  }
+
+  it('uses UID EXPUNGE when the server advertises UIDPLUS', async () => {
+    const { socket, state } = fakeImap({
+      greeting,
+      respond: (tag, command) =>
+        command.startsWith('CAPABILITY')
+          ? `* CAPABILITY IMAP4rev1 UIDPLUS\r\n${tag} OK done\r\n`
+          : `${tag} OK done\r\n`,
+    })
+
+    const connection = await ImapConnection.open(config, 200, connectorOf(socket))
+    await connection.deleteMany([3, 5])
+
+    const commands = commandsOf(state)
+    expect(commands).toContain('UID EXPUNGE 3,5')
+    // A bare EXPUNGE would also expunge other clients' \Deleted mail.
+    expect(commands).not.toContain('EXPUNGE')
+  })
+
+  it('never runs a bare EXPUNGE that would delete other clients deleted mail', async () => {
+    const { socket, state } = fakeImap({
+      greeting,
+      respond: (tag, command) => {
+        if (command.startsWith('CAPABILITY')) {
+          return `* CAPABILITY IMAP4rev1\r\n${tag} OK done\r\n`
+        }
+        if (command === 'UID SEARCH DELETED') {
+          // A real server also reports the UIDs we just flagged: 3 and 5.
+          return `* SEARCH 3 5 9 11\r\n${tag} OK done\r\n`
+        }
+        return `${tag} OK done\r\n`
+      },
+    })
+
+    const connection = await ImapConnection.open(config, 200, connectorOf(socket))
+    await connection.deleteMany([3, 5])
+
+    const commands = commandsOf(state)
+    expect(commands).toContain('UID STORE 3,5 +FLAGS (\\Deleted)')
+    // The other client's already-deleted messages are protected: their flag is
+    // cleared before the EXPUNGE and restored afterwards.
+    expect(commands).toContain('UID STORE 9,11 -FLAGS (\\Deleted)')
+    expect(commands).toContain('EXPUNGE')
+    expect(commands).toContain('UID STORE 9,11 +FLAGS (\\Deleted)')
+    // UID EXPUNGE without the capability must never be attempted.
+    expect(commands.some((command) => command.startsWith('UID EXPUNGE'))).toBe(false)
+
+    const clear = commands.indexOf('UID STORE 9,11 -FLAGS (\\Deleted)')
+    const expunge = commands.indexOf('EXPUNGE')
+    const restore = commands.indexOf('UID STORE 9,11 +FLAGS (\\Deleted)')
+    expect(clear).toBeLessThan(expunge)
+    expect(expunge).toBeLessThan(restore)
+  })
+})
+
 describe('IMAP responses', () => {
   it('requests the forwarding headers a "to" filter matches on', () => {
     // These are the only place a forwarding alias appears when the forwarder

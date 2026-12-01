@@ -1032,6 +1032,11 @@ async function runSyncChunkLocked(
           account.id,
           folder,
         ),
+        // UIDs restart at 1 under the new UIDVALIDITY: the automation cursor is
+        // reset too, otherwise a high old value would hide every new message.
+        env.DB.prepare(
+          'UPDATE imap_sync SET notified_uid = 0 WHERE account_id = ? AND folder = ?',
+        ).bind(account.id, folder),
       ])
       await env.DB.prepare(
         'DELETE FROM imap_body_cache WHERE account_id = ? AND folder = ?',

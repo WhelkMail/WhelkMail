@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS imap_sync (
   folder TEXT NOT NULL,
   uid_validity INTEGER,
   max_uid INTEGER NOT NULL DEFAULT 0,
+  notified_uid INTEGER NOT NULL DEFAULT 0,
   min_uid INTEGER NOT NULL DEFAULT 0,
   backfill_done INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'idle',
