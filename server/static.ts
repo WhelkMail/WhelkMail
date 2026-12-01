@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, resolve, sep } from 'node:path'
-import { SECURITY_HEADERS } from './app'
+import { SECURITY_HEADERS } from '../functions/_lib/request-guard'
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',

@@ -21,6 +21,7 @@ import {
   threadKeyFor,
 } from './mail/thread-key'
 import { archiveStorageCandidates, getImapArchiveStorage } from './storage'
+import { recordCleanupFailures, type PurgeFailure } from './storage/cleanup-log'
 import { imapMessageId } from './mail/ids'
 import {
   aliasAddresses,
@@ -361,6 +362,17 @@ async function transferLabels(
     return
   }
   const byKey = new Map(headers.map((header) => [header.stableKey, header]))
+  // `stable_key` is not guaranteed unique (a deterministic fallback when the
+  // message has no Message-ID). Only transfer labels when exactly one old and
+  // one new message share the key, so labels never land on the wrong message.
+  const newKeyCount = new Map<string, number>()
+  for (const header of headers) {
+    newKeyCount.set(header.stableKey, (newKeyCount.get(header.stableKey) ?? 0) + 1)
+  }
+  const oldKeyCount = new Map<string, number>()
+  for (const row of stale.results) {
+    oldKeyCount.set(row.stable_key, (oldKeyCount.get(row.stable_key) ?? 0) + 1)
+  }
   const oldIds = stale.results.map((row) => row.id)
   const oldPlaceholders = oldIds.map(() => '?').join(', ')
   const labels = await env.DB.prepare(
@@ -370,9 +382,14 @@ async function transferLabels(
     .all<{ message_id: string; label_id: string }>()
   const createdAt = new Date().toISOString()
   const statements: D1PreparedStatement[] = []
+  const transferredOldIds = new Set<string>()
   for (const row of stale.results) {
     const target = byKey.get(row.stable_key)
     if (!target) {
+      continue
+    }
+    if ((newKeyCount.get(row.stable_key) ?? 0) !== 1 || (oldKeyCount.get(row.stable_key) ?? 0) !== 1) {
+      // Ambiguous key: leave the labels on the old row instead of guessing.
       continue
     }
     for (const label of labels.results.filter((item) => item.message_id === row.id)) {
@@ -382,14 +399,66 @@ async function transferLabels(
         ).bind(target.id, accountId, target.folder, label.label_id, createdAt),
       )
     }
+    transferredOldIds.add(row.id)
   }
   for (const oldId of oldIds) {
+    if (!transferredOldIds.has(oldId)) {
+      continue
+    }
     statements.push(
       env.DB.prepare('DELETE FROM message_labels WHERE message_id = ?').bind(oldId),
     )
   }
   if (statements.length > 0) {
     await env.DB.batch(statements)
+  }
+}
+
+interface ArchiveRow {
+  id: string
+  archive_key: string | null
+  archive_driver: string | null
+}
+
+/**
+ * Remove the archived objects of rows that are being dropped from the mirror.
+ *
+ * Failures are recorded in `storage_cleanup_log` so an object that could not be
+ * deleted is at least traceable, exactly like an account purge.
+ */
+async function removeArchiveObjects(
+  env: Env,
+  account: AccountRow,
+  rows: ArchiveRow[],
+): Promise<void> {
+  const failures: PurgeFailure[] = []
+  for (const row of rows) {
+    if (!row.archive_key) {
+      continue
+    }
+    let error: unknown = null
+    let removed = false
+    // The object may have been written by the other backend: try the recorded
+    // driver first, then the remaining one.
+    for (const storage of archiveStorageCandidates(env, account, row.archive_driver)) {
+      try {
+        await storage.remove(row.archive_key)
+        removed = true
+        break
+      } catch (removeError) {
+        error = removeError
+      }
+    }
+    if (!removed) {
+      failures.push({
+        driver: row.archive_driver ?? 'archive',
+        key: row.archive_key,
+        error: error instanceof Error ? error.message : String(error ?? 'no archive backend'),
+      })
+    }
+  }
+  if (failures.length > 0) {
+    await recordCleanupFailures(env, account, failures).catch(() => undefined)
   }
 }
 
@@ -412,21 +481,7 @@ async function pruneFolder(
     return
   }
   if (!keepArchive) {
-    for (const row of stale) {
-      if (!row.archive_key) {
-        continue
-      }
-      // The object may have been written by the other backend: try the recorded
-      // driver first, then the remaining one.
-      for (const storage of archiveStorageCandidates(env, account, row.archive_driver)) {
-        try {
-          await storage.remove(row.archive_key)
-          break
-        } catch {
-          // best effort, try the next backend
-        }
-      }
-    }
+    await removeArchiveObjects(env, account, stale)
   }
   const statements: D1PreparedStatement[] = []
   for (const row of stale) {
@@ -1023,6 +1078,19 @@ async function runSyncChunkLocked(
     const uidNext = details.uidNext
 
     if (shouldResetOnUidValidity(row?.uid_validity, details.uidValidity)) {
+      // The mirror rows are dropped below, and their UIDs no longer identify the
+      // provider messages. Archived copies are a backup of the provider mail
+      // (pruneFolder removes them too) unless provider cleanup is enabled, in
+      // which case the archive is the durable copy and must be kept. Either way,
+      // removal failures are logged so orphaned objects stay traceable.
+      if (!account.delete_after_archive) {
+        const archived = await env.DB.prepare(
+          "SELECT id, archive_key, archive_driver FROM imap_messages WHERE account_id = ? AND folder = ? AND archive_key IS NOT NULL",
+        )
+          .bind(account.id, folder)
+          .all<ArchiveRow>()
+        await removeArchiveObjects(env, account, archived.results)
+      }
       await env.DB.batch([
         env.DB.prepare('DELETE FROM message_labels WHERE account_id = ? AND folder = ?').bind(
           account.id,

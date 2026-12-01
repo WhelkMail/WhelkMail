@@ -3,8 +3,8 @@ export interface Env {
   BUCKET?: R2Bucket
   APP_PASSWORD: string
   TOKEN_ENC_KEY: string
-  GOOGLE_CLIENT_ID: string
-  GOOGLE_CLIENT_SECRET: string
+  GOOGLE_CLIENT_ID?: string
+  GOOGLE_CLIENT_SECRET?: string
   GOOGLE_MAIL_CLIENT_ID?: string
   GOOGLE_MAIL_CLIENT_SECRET?: string
   MICROSOFT_CLIENT_ID?: string

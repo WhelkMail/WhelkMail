@@ -38,6 +38,11 @@ const decoder = new TextDecoder()
 export class SmtpError extends Error {
   /** Set when the server answered with a negative reply (a real rejection). */
   replyCode?: number
+  /**
+   * Set when the whole message was transmitted but the final reply was lost:
+   * the server may have accepted it, so a retry could send it twice.
+   */
+  unknownOutcome?: boolean
 }
 
 /**
@@ -93,6 +98,8 @@ export class SmtpConnection {
   private capabilities: string[] = []
   private timeoutMs: number
   private closed = false
+  /** Whether the current send has already transmitted the full message body. */
+  private bodySent = false
 
   constructor(socket: SmtpSocketLike, timeoutMs = DEFAULT_TIMEOUT_MS) {
     this.socket = socket
@@ -283,7 +290,15 @@ export class SmtpConnection {
       this.timeoutMs,
       'SMTP send timed out',
       () => this.close(),
-    )
+    ).catch((error) => {
+      // The body is fully sent, so a dropped connection or a timeout on the
+      // final reply (including the outer send deadline) leaves the outcome
+      // unknown. A negative reply sets replyCode and is a definite rejection.
+      if (this.bodySent && error instanceof SmtpError && error.replyCode === undefined) {
+        error.unknownOutcome = true
+      }
+      throw error
+    })
   }
 
   private async sendRawInner(
@@ -291,6 +306,7 @@ export class SmtpConnection {
     from: string,
     recipients: string[],
   ): Promise<void> {
+    this.bodySent = false
     await this.write(`MAIL FROM:<${from}>`)
     await this.expect([250], 'MAIL FROM')
     for (const recipient of recipients) {
@@ -307,6 +323,7 @@ export class SmtpConnection {
       .map((line) => (line.startsWith('.') ? `.${line}` : line))
       .join('\r\n')
     await this.writer.write(encoder.encode(`${stuffed}\r\n.\r\n`))
+    this.bodySent = true
     await this.expect([250], 'Message body')
   }
 

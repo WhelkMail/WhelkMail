@@ -290,13 +290,14 @@ Key/value store for deployment-wide preferences: signatures (`default_signature`
 ## 6. Security model
 
 - **Single shared password + optional 2FA:** `APP_PASSWORD` protects the whole deployment. Two-factor authentication (TOTP, RFC 6238) can be enabled in Settings → Security; it is **off by default** and works with any authenticator app. Recovery codes are shown once and stored only as SHA-256 hashes.
-- **Sessions:** random 256-bit session IDs; only their SHA-256 hashes are stored in D1 (`sessions`). TTL is 7 days. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS. Logout revokes the session. Deleting the `sessions` table rows invalidates all sessions.
-- **Brute-force protection:** login and 2FA attempts are rate limited per IP in D1 (10 attempts per 15 minutes, then a 15-minute block).
-- **Origin check:** mutating requests with a foreign `Origin` header are rejected.
+- **Sessions:** random 256-bit session IDs; only their SHA-256 hashes are stored in D1 (`sessions`). The absolute TTL is 7 days, and an unused session also expires after 3 days without a request (`last_seen_at` slides on activity). Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS. Logout revokes the session, disabling 2FA ends every session, and deleting the `sessions` table rows invalidates all of them.
+- **Brute-force protection:** login and 2FA attempts are rate limited per IP in D1 (10 attempts per 15 minutes, then a 15-minute block). The counter is incremented in SQL so concurrent failures are counted.
+- **2FA replay protection:** a TOTP code is accepted once per time-step, the signed login challenge is single-use, and recovery codes are consumed atomically (they still work if the TOTP secret itself can no longer be decrypted).
+- **Origin check:** mutating requests with a foreign `Origin` header are rejected, and so are cookie-authenticated mutations that send no `Origin`. The public login, 2FA and cron endpoints are exempt, and read-only requests are not checked.
 - **OAuth:** one-time state stored in D1 with a 10-minute TTL, plus PKCE (`S256`) for Google, Microsoft and Google Drive.
 - **Credential encryption:** IMAP/SMTP passwords, OAuth refresh tokens and relay API keys are encrypted with AES-256-GCM using `TOKEN_ENC_KEY` (32 raw bytes, base64 encoded). Session/challenge signatures use an HKDF-derived subkey.
 - **Security headers:** CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy` and `Cross-Origin-Opener-Policy` are set on static assets (`public/_headers`) and API responses (middleware).
-- **Key rotation:** changing `TOKEN_ENC_KEY` makes all stored credentials unreadable and invalidates sessions and pending OAuth states. Users must re-enter passwords and reconnect OAuth accounts.
+- **Key rotation:** changing `TOKEN_ENC_KEY` makes the stored account credentials **and the encrypted TOTP secret** unreadable, so users must re-enter passwords and reconnect OAuth accounts, and 2FA must be set up again (existing recovery codes still work to sign in until then). It does **not** invalidate sessions or pending OAuth states: those store token/state hashes and do not depend on the key. Back up the key with the database; changing it without re-encrypting leaves old values unrecoverable.
 - **No multi-tenancy:** there is no per-user isolation. This is intended for personal or small trusted deployments. Put Cloudflare Access in front for stronger authentication.
 - **Secrets:** `.dev.vars`, `.env` and `.wrangler` are gitignored. Production secrets belong in the Pages project settings.
 

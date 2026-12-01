@@ -5,6 +5,7 @@ import { migrateSqlite } from './adapters/db/migrate'
 import { openSqlite, type SqliteDatabase } from './adapters/db/sqlite'
 import { createS3Bucket } from './adapters/storage/s3'
 import { appPasswordProblem, MIN_APP_PASSWORD_LENGTH } from '../shared/app-password'
+import { tokenKeyProblem } from '../shared/token-key'
 
 export interface NodeEnvironment {
   env: Env
@@ -109,11 +110,23 @@ export function loadNodeEnvironment(root = process.cwd()): NodeEnvironment {
     console.warn(`[env] ${message}`)
   }
 
+  const tokenKey = required('TOKEN_ENC_KEY')
+  const tokenProblem = tokenKeyProblem(tokenKey)
+  if (tokenProblem) {
+    // An unusable key cannot encrypt or decrypt anything: fail at startup in
+    // production instead of at the first credential operation.
+    const message = `${tokenProblem}. Generate one with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(message)
+    }
+    console.warn(`[env] ${message}`)
+  }
+
   const env: Env = {
     DB: database as unknown as Env['DB'],
     BUCKET: bucket as Env['BUCKET'],
     APP_PASSWORD: appPassword,
-    TOKEN_ENC_KEY: required('TOKEN_ENC_KEY'),
+    TOKEN_ENC_KEY: tokenKey,
     GOOGLE_CLIENT_ID: '',
     GOOGLE_CLIENT_SECRET: '',
     CRON_SECRET: cronSecret,

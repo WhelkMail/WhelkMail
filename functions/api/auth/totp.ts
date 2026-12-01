@@ -1,4 +1,4 @@
-import { verifyPassword } from '../../_lib/crypto'
+import { revokeAllSessions, verifyPassword } from '../../_lib/crypto'
 import type { Env } from '../../_lib/env'
 import { fail, json, readJson } from '../../_lib/http'
 import {
@@ -82,6 +82,9 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       return fail('Invalid authentication code', 401, undefined, 'totp_invalid')
     }
     await disableTwoFactor(context.env)
+    // Disabling 2FA is a security downgrade: end every session so a stolen
+    // cookie cannot keep a weaker account open.
+    await revokeAllSessions(context.env)
     return json({ ok: true })
   }
 

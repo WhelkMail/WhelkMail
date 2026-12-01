@@ -183,13 +183,46 @@ describe('SMTP send timeouts', () => {
     })
 
     const connection = await SmtpConnection.open(config, 200, connectorOf(socket))
-    await expect(
-      connection.sendRaw(encoder.encode('Subject: hi\r\n\r\nbody'), 'a@example.com', [
-        'b@example.com',
-      ]),
-    ).rejects.toThrow(/SMTP send timed out/)
+    const error = await connection
+      .sendRaw(encoder.encode('Subject: hi\r\n\r\nbody'), 'a@example.com', ['b@example.com'])
+      .then(() => null)
+      .catch((thrown: unknown) => thrown)
+    expect(error).toBeInstanceOf(SmtpError)
+    expect((error as SmtpError).unknownOutcome).toBe(true)
+    expect((error as SmtpError).message).toMatch(/SMTP send timed out/)
     expect(state.closed).toBe(true)
     expect(state.sent).toContain('DATA')
+  })
+
+  it('treats a negative reply after the body as a definite failure', async () => {
+    const { socket } = fakeSocket({
+      ...ehloOnly(),
+      respond: (line) => {
+        if (line.startsWith('EHLO')) {
+          return '250-mail.example\r\n250 AUTH PLAIN\r\n\r\n'
+        }
+        if (line.startsWith('MAIL FROM') || line.startsWith('RCPT TO')) {
+          return '250 ok\r\n'
+        }
+        if (line === 'DATA') {
+          return '354 go ahead\r\n'
+        }
+        if (line === '.') {
+          return '554 message rejected\r\n'
+        }
+        return null
+      },
+    })
+
+    const connection = await SmtpConnection.open(config, 200, connectorOf(socket))
+    const error = await connection
+      .sendRaw(encoder.encode('Subject: hi\r\n\r\nbody'), 'a@example.com', ['b@example.com'])
+      .then(() => null)
+      .catch((thrown: unknown) => thrown)
+    expect(error).toBeInstanceOf(SmtpError)
+    expect((error as SmtpError).replyCode).toBe(554)
+    // A refusal is not "unknown": the server explicitly rejected the message.
+    expect((error as SmtpError).unknownOutcome).toBeFalsy()
   })
 
   it('completes a full transaction', async () => {

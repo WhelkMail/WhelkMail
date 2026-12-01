@@ -62,18 +62,32 @@ async function codeForCounter(secret: string, counter: number): Promise<string> 
   return String(binary % 1_000_000).padStart(6, '0')
 }
 
-export async function verifyTotp(secret: string, code: string, window = 1): Promise<boolean> {
+/**
+ * The time-step a code matches, or null. Callers keep the last accepted counter
+ * so the same code cannot be replayed within its validity window.
+ */
+export async function matchTotpCounter(
+  secret: string,
+  code: string,
+  window = 1,
+): Promise<number | null> {
   const normalized = code.replace(/\s+/g, '')
   if (!/^\d{6}$/.test(normalized)) {
-    return false
+    return null
   }
   const counter = Math.floor(Date.now() / 1000 / 30)
+  let matched: number | null = null
   for (let index = -window; index <= window; index += 1) {
-    if (await codeForCounter(secret, counter + index) === normalized) {
-      return true
+    const candidate = counter + index
+    if ((await codeForCounter(secret, candidate)) === normalized) {
+      matched = matched === null ? candidate : Math.max(matched, candidate)
     }
   }
-  return false
+  return matched
+}
+
+export async function verifyTotp(secret: string, code: string, window = 1): Promise<boolean> {
+  return (await matchTotpCounter(secret, code, window)) !== null
 }
 
 export function otpauthUri(secret: string, account: string, issuer = 'WhelkMail'): string {

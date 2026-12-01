@@ -16,6 +16,7 @@ import { deleteDraftById } from '../../_lib/mail/drafts'
 import { appendToSent } from '../../_lib/mail/imap'
 import { resolveCopyTarget, storeCopyInMailbox } from '../../_lib/mail/relay-target'
 import { sendWithAccount } from '../../_lib/mail/smtp'
+import { SmtpError } from '../../_lib/smtp/client'
 import { queueSync } from '../../_lib/sync'
 import { buildMime, snippetOf } from '../../_lib/mime'
 import { normalizeMessageId, threadKeyFor } from '../../_lib/mail/thread-key'
@@ -209,6 +210,17 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
         ...input.bcc,
       ])
     } catch (error) {
+      if (error instanceof SmtpError && error.unknownOutcome) {
+        // The message was transmitted but the server's final reply was lost:
+        // the send may already have succeeded, so warn instead of inviting a
+        // duplicate retry.
+        return fail(
+          'The message may have been sent',
+          502,
+          'The SMTP server closed the connection before confirming delivery. Check the Sent folder before sending again.',
+          'smtp_unknown',
+        )
+      }
       return fail(
         'SMTP send failed',
         502,

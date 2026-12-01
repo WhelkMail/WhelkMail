@@ -6,6 +6,7 @@ import type { Env } from '../../_lib/env'
 import { cleanupBodyCache } from '../../_lib/body-cache'
 import { pruneMirroredMetadata } from '../../_lib/retention'
 import { runFolderAutomation } from '../../_lib/automation'
+import { cleanupExpiredAuth } from '../../_lib/crypto'
 import { applyFilters } from '../../_lib/filters'
 import { processAutoReply } from '../../_lib/auto-reply'
 import { forwardFilteredMessage } from '../../_lib/forward'
@@ -217,6 +218,7 @@ export async function runScheduledTasks(
 
   await cleanupBodyCache(env).catch(() => undefined)
   await cleanupExpiredSyncLocks(env).catch(() => undefined)
+  await cleanupExpiredAuth(env).catch(() => undefined)
   await pruneMirroredMetadata(env).catch(() => undefined)
 
   if (gone.size > 0) {

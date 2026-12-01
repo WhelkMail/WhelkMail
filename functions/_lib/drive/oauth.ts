@@ -30,7 +30,7 @@ export function buildAuthorizeUrl(
   codeChallenge?: string,
 ): string {
   const url = new URL('https://accounts.google.com/o/oauth2/v2/auth')
-  url.searchParams.set('client_id', env.GOOGLE_CLIENT_ID)
+  url.searchParams.set('client_id', env.GOOGLE_CLIENT_ID ?? '')
   url.searchParams.set('redirect_uri', redirectUri)
   url.searchParams.set('response_type', 'code')
   url.searchParams.set('scope', DRIVE_SCOPES)
@@ -53,8 +53,8 @@ export async function exchangeCode(
 ): Promise<TokenResponse> {
   const body = new URLSearchParams({
     code,
-    client_id: env.GOOGLE_CLIENT_ID,
-    client_secret: env.GOOGLE_CLIENT_SECRET,
+    client_id: env.GOOGLE_CLIENT_ID ?? '',
+    client_secret: env.GOOGLE_CLIENT_SECRET ?? '',
     redirect_uri: redirectUri,
     grant_type: 'authorization_code',
   })
@@ -79,8 +79,8 @@ export async function refreshAccessToken(env: Env, refreshToken: string): Promis
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       refresh_token: refreshToken,
-      client_id: env.GOOGLE_CLIENT_ID,
-      client_secret: env.GOOGLE_CLIENT_SECRET,
+      client_id: env.GOOGLE_CLIENT_ID ?? '',
+      client_secret: env.GOOGLE_CLIENT_SECRET ?? '',
       grant_type: 'refresh_token',
     }),
   })

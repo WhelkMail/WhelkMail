@@ -4,8 +4,18 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+/** Session expiry after a period without any request, shorter than the absolute TTL. */
+const SESSION_IDLE_SECONDS = 60 * 60 * 24 * 3
+/** `last_seen_at` is written at most this often, so reads do not become writes. */
+const SESSION_TOUCH_SECONDS = 300
 const TWO_FACTOR_CHALLENGE_TTL_SECONDS = 300
 const OAUTH_STATE_TTL_SECONDS = 600
+
+/** Changes count of a D1 run, which is what makes conditional updates safe. */
+export function changesOf(result: unknown): number {
+  const meta = (result as { meta?: { changes?: number } } | null)?.meta
+  return Number(meta?.changes ?? 0)
+}
 
 export type OAuthKind = 'google' | 'microsoft' | 'drive'
 
@@ -86,6 +96,12 @@ async function hmacKey(env: Env): Promise<CryptoKey> {
   )
 }
 
+/**
+ * Encrypted values carry a format version so the cipher, IV size or KDF can be
+ * changed later while old values stay readable.
+ */
+const ENCRYPTED_FORMAT = 'v1'
+
 export async function encryptString(env: Env, value: string): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const ciphertext = await crypto.subtle.encrypt(
@@ -93,11 +109,16 @@ export async function encryptString(env: Env, value: string): Promise<string> {
     await aesKey(env),
     encoder.encode(value),
   )
-  return `${toBase64(iv)}.${toBase64(new Uint8Array(ciphertext))}`
+  return `${ENCRYPTED_FORMAT}.${toBase64(iv)}.${toBase64(new Uint8Array(ciphertext))}`
 }
 
 export async function decryptString(env: Env, value: string): Promise<string> {
-  const [ivPart, dataPart] = value.split('.')
+  const parts = value.split('.')
+  // Versioned `v1.iv.data`, plus the legacy `iv.data` written before versioning.
+  const [ivPart, dataPart] =
+    parts.length === 3 && parts[0] === ENCRYPTED_FORMAT
+      ? [parts[1], parts[2]]
+      : [parts[0], parts[1]]
   if (!ivPart || !dataPart) {
     throw new Error('Invalid encrypted token')
   }
@@ -170,9 +191,11 @@ export async function verifySession(env: Env, token: string | null): Promise<boo
     return false
   }
   const tokenHash = await sha256Hex(token)
-  const row = await env.DB.prepare('SELECT id, expires_at FROM sessions WHERE token_hash = ?')
+  const row = await env.DB.prepare(
+    'SELECT id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?',
+  )
     .bind(tokenHash)
-    .first<{ id: string; expires_at: number }>()
+    .first<{ id: string; expires_at: number; last_seen_at: string }>()
   if (!row) {
     return false
   }
@@ -180,6 +203,19 @@ export async function verifySession(env: Env, token: string | null): Promise<boo
   if (row.expires_at <= now) {
     await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
     return false
+  }
+  // Idle expiry: an unused session ends before its absolute TTL. `last_seen_at`
+  // is an ISO timestamp from createSession.
+  const lastSeenMs = Date.parse(row.last_seen_at)
+  if (Number.isFinite(lastSeenMs) && Date.now() - lastSeenMs > SESSION_IDLE_SECONDS * 1000) {
+    await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
+    return false
+  }
+  // Slide the idle window, but only occasionally: this path runs on every call.
+  if (Number.isFinite(lastSeenMs) && Date.now() - lastSeenMs > SESSION_TOUCH_SECONDS * 1000) {
+    await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+      .bind(new Date().toISOString(), row.id)
+      .run()
   }
   return true
 }
@@ -192,6 +228,11 @@ export async function revokeSession(env: Env, token: string | null): Promise<voi
   await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run()
 }
 
+/** Sign out every session, for a security-sensitive change (e.g. disabling 2FA). */
+export async function revokeAllSessions(env: Env): Promise<void> {
+  await env.DB.prepare('DELETE FROM sessions').run()
+}
+
 export async function verifyPassword(env: Env, password: string): Promise<boolean> {
   if (!env.APP_PASSWORD) {
     return false
@@ -200,10 +241,19 @@ export async function verifyPassword(env: Env, password: string): Promise<boolea
 }
 
 export async function createTwoFactorChallenge(env: Env): Promise<string> {
-  const expires = Math.floor(Date.now() / 1000) + TWO_FACTOR_CHALLENGE_TTL_SECONDS
+  const now = Math.floor(Date.now() / 1000)
+  const expires = now + TWO_FACTOR_CHALLENGE_TTL_SECONDS
   const nonce = randomToken(16)
   const payload = `2fa:${expires}:${nonce}`
   const signature = await sign(env, payload)
+  // Store the nonce so the challenge can be redeemed exactly once: a signed
+  // token alone stays valid until it expires, which allows replay.
+  await env.DB.prepare(
+    `INSERT INTO oauth_states (state_hash, kind, account_id, code_verifier, created_at, expires_at, used)
+     VALUES (?, '2fa', '', NULL, ?, ?, 0)`,
+  )
+    .bind(await sha256Hex(nonce), now, expires)
+    .run()
   return `${toBase64Url(encoder.encode(payload))}.${signature}`
 }
 
@@ -222,12 +272,20 @@ export async function verifyTwoFactorChallenge(env: Env, challenge: string): Pro
   if (!safeEqual(signature, expected)) {
     return false
   }
-  const [prefix, expiresPart] = payload.split(':')
+  const [prefix, expiresPart, nonce] = payload.split(':')
   const expires = Number(expiresPart)
-  if (prefix !== '2fa' || !Number.isFinite(expires)) {
+  const now = Math.floor(Date.now() / 1000)
+  if (prefix !== '2fa' || !nonce || !Number.isFinite(expires) || expires < now) {
     return false
   }
-  return expires >= Math.floor(Date.now() / 1000)
+  // Consume the stored nonce atomically: only one request can redeem it.
+  const result = await env.DB.prepare(
+    `UPDATE oauth_states SET used = 1
+      WHERE state_hash = ? AND kind = '2fa' AND used = 0 AND expires_at > ?`,
+  )
+    .bind(await sha256Hex(nonce), now)
+    .run()
+  return changesOf(result) === 1
 }
 
 export async function createOAuthState(
@@ -262,9 +320,15 @@ export async function consumeOAuthState(
   if (!row) {
     return null
   }
-  await env.DB.prepare('UPDATE oauth_states SET used = 1 WHERE state_hash = ?')
+  // Consume atomically: two concurrent callbacks must not both see used = 0.
+  const consumed = await env.DB.prepare(
+    'UPDATE oauth_states SET used = 1 WHERE state_hash = ? AND used = 0',
+  )
     .bind(stateHash)
     .run()
+  if (changesOf(consumed) !== 1) {
+    return null
+  }
   return { accountId: row.account_id, codeVerifier: row.code_verifier }
 }
 
