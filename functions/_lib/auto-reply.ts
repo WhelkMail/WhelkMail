@@ -163,13 +163,6 @@ export async function processAutoReply(
   })
   try {
     await sendWithAccount(env, account, mime, [row.from_email])
-    if (!account.auto_saves_sent) {
-      await appendToSent(env, account, mime).catch(() => undefined)
-    }
-    await env.DB.prepare('UPDATE auto_reply_log SET status = ? WHERE id = ?')
-      .bind('sent', logId)
-      .run()
-    return 'sent'
   } catch (error) {
     const unknown = error instanceof SmtpError && error.unknownOutcome === true
     await env.DB.prepare('UPDATE auto_reply_log SET status = ?, error = ? WHERE id = ?')
@@ -182,4 +175,18 @@ export async function processAutoReply(
       .catch(() => undefined)
     return unknown ? 'unknown' : 'error'
   }
+
+  // The reply was accepted by SMTP. The sent copy and the log update are best
+  // effort: a failure here must not mark an accepted reply as failed, which the
+  // queue would retry and send twice.
+  if (!account.auto_saves_sent) {
+    await appendToSent(env, account, mime).catch(() => undefined)
+  }
+  await env.DB.prepare('UPDATE auto_reply_log SET status = ? WHERE id = ?')
+    .bind('sent', logId)
+    .run()
+    .catch((error) => {
+      console.error('[auto-reply] sent but could not record the result', error)
+    })
+  return 'sent'
 }

@@ -94,10 +94,17 @@ async function finish(
 }
 
 async function runForward(env: Env, account: AccountRow, task: TaskRow): Promise<string> {
-  const filter = await env.DB.prepare('SELECT forward_to_json FROM filters WHERE id = ?')
+  // Re-read the filter: it may have been disabled or re-scoped after the task
+  // was enqueued, and the send must reflect the current configuration.
+  const filter = await env.DB.prepare(
+    'SELECT forward_to_json, enabled, account_id FROM filters WHERE id = ?',
+  )
     .bind(task.target)
-    .first<{ forward_to_json: string }>()
-  if (!filter) {
+    .first<{ forward_to_json: string; enabled: number; account_id: string }>()
+  if (!filter || !filter.enabled) {
+    return 'skipped'
+  }
+  if (filter.account_id && filter.account_id !== account.id) {
     return 'skipped'
   }
   let recipients: string[] = []
@@ -151,9 +158,13 @@ async function runTask(env: Env, task: TaskRow, nowSeconds: number): Promise<'do
 
   switch (outcome) {
     case 'sent':
-    case 'skipped':
       await finish(env, task.id, 'done', null)
       return task.kind === 'forward' ? 'forwarded' : 'replied'
+    case 'skipped':
+      // Nothing to do (filter disabled, already forwarded, auto-reply not
+      // applicable): completed, but not counted as a send.
+      await finish(env, task.id, 'done', null)
+      return 'done'
     case 'done':
       await finish(env, task.id, 'done', null)
       return 'done'
@@ -195,23 +206,35 @@ export async function drainAutomationTasks(
   const staleBefore = new Date(Date.now() - STALE_RUNNING_MS).toISOString()
   const result: AutomationDrainResult = { processed: 0, forwarded: 0, replied: 0, retried: 0 }
 
+  // A task left `running` by a dead worker may already have sent its message.
+  // Re-running it could send a second copy, so it is closed as `unknown`
+  // (possibly delivered) and never retried automatically.
+  await env.DB.prepare(
+    `UPDATE automation_tasks
+        SET status = 'unknown',
+            last_error = 'Interrupted while running; the send may have completed',
+            next_attempt_at = 0,
+            updated_at = ?
+      WHERE status = 'running' AND updated_at < ?`,
+  )
+    .bind(new Date().toISOString(), staleBefore)
+    .run()
+
   const due = await env.DB.prepare(
     `SELECT id, account_id, message_id, kind, target, attempts FROM automation_tasks
-      WHERE (status IN ('pending', 'failed') AND next_attempt_at <= ?)
-         OR (status = 'running' AND updated_at < ?)
+      WHERE status IN ('pending', 'failed') AND next_attempt_at <= ?
       ORDER BY next_attempt_at ASC LIMIT ?`,
   )
-    .bind(nowSeconds, staleBefore, limit)
+    .bind(nowSeconds, limit)
     .all<TaskRow>()
 
   for (const task of due.results) {
-    // Claim atomically so two cron runs cannot process the same task. A stale
-    // `running` row is reclaimable; a fresh one is not.
+    // Claim atomically so two cron runs cannot process the same task.
     const claim = await env.DB.prepare(
       `UPDATE automation_tasks SET status = 'running', updated_at = ?
-        WHERE id = ? AND (status IN ('pending', 'failed') OR (status = 'running' AND updated_at < ?))`,
+        WHERE id = ? AND status IN ('pending', 'failed')`,
     )
-      .bind(new Date().toISOString(), task.id, staleBefore)
+      .bind(new Date().toISOString(), task.id)
       .run()
     if (changesOf(claim) !== 1) {
       continue

@@ -291,11 +291,21 @@ export class SmtpConnection {
       'SMTP send timed out',
       () => this.close(),
     ).catch((error) => {
-      // The body is fully sent, so a dropped connection or a timeout on the
-      // final reply (including the outer send deadline) leaves the outcome
-      // unknown. A negative reply sets replyCode and is a definite rejection.
-      if (this.bodySent && error instanceof SmtpError && error.replyCode === undefined) {
-        error.unknownOutcome = true
+      // A negative reply sets replyCode and is a definite rejection.
+      if (error instanceof SmtpError && error.replyCode !== undefined) {
+        throw error
+      }
+      // Once the body write has started, a dropped connection, a timeout or any
+      // other writer/socket error cannot prove the server did not receive the
+      // message. Normalise it to an SmtpError flagged as an unknown outcome so
+      // callers never treat it as a safe-to-retry failure.
+      if (this.bodySent) {
+        const wrapped =
+          error instanceof SmtpError
+            ? error
+            : new SmtpError(error instanceof Error ? error.message : 'SMTP send failed')
+        wrapped.unknownOutcome = true
+        throw wrapped
       }
       throw error
     })

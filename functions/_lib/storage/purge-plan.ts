@@ -44,9 +44,14 @@ export function planAccountPurge(
     if (!row.key) {
       continue
     }
-    // Without a recorded driver there is no way to know which backend wrote the
-    // object, so it is removed from both (the wrong attempt is a harmless no-op).
-    for (const driver of row.driver ? [row.driver] : LEGACY_ARCHIVE_DRIVERS) {
+    // Without a usable driver there is no way to know which backend wrote the
+    // object, so it is removed from both (the wrong attempt is a harmless
+    // no-op). The migration backfill stores the sentinel `archive` for old rows
+    // that never recorded a driver, so anything that is not `r2`/`drive` is
+    // treated as legacy instead of being passed to an unknown backend.
+    const known = row.driver === 'r2' || row.driver === 'drive'
+    const drivers = known && row.driver ? [row.driver] : LEGACY_ARCHIVE_DRIVERS
+    for (const driver of drivers) {
       add(plan.archives, driver, row.key)
     }
   }

@@ -30,6 +30,13 @@ describe('planAccountPurge', () => {
     expect([...plan.archives.get('r2') ?? []]).toEqual(['imap/a/inbox/1/inbox-1.eml'])
   })
 
+  it('treats the migration sentinel as an unknown driver', () => {
+    // The 037 backfill stores `archive` when the old row had no driver; it must
+    // still be removed from both backends, not passed to a non-existent one.
+    const plan = planAccountPurge([], [{ driver: 'archive', key: 'imap/a/inbox/1/x.eml' }])
+    expect([...plan.archives.keys()].sort()).toEqual(['drive', 'r2'])
+  })
+
   it('trusts the recorded archive driver', () => {
     const plan = planAccountPurge(
       [],

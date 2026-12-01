@@ -81,6 +81,65 @@ describe('automation task queue', () => {
     expect(taskRow().attempts).toBe(2)
   })
 
+  it('closes an interrupted running task as unknown without resending', async () => {
+    seedInboxMessage('m1')
+    database
+      .prepare("INSERT INTO app_settings (key, value) VALUES ('auto_reply_enabled', '1')")
+      .executeSync()
+    await enqueueAutomationTask(env, { accountId: 'acc', messageId: 'm1', kind: 'auto_reply' })
+    // Simulate a worker that died after claiming the task.
+    const old = new Date(Date.now() - 11 * 60 * 1000).toISOString()
+    database
+      .prepare("UPDATE automation_tasks SET status = 'running', updated_at = ?")
+      .bind(old)
+      .executeSync()
+
+    const run = await drainAutomationTasks(env, { now: Math.floor(Date.now() / 1000) })
+    // It is not re-executed: the message may already have been sent.
+    expect(run.processed).toBe(0)
+    expect(taskRow().status).toBe('unknown')
+  })
+
+  it('skips a forward whose filter was disabled after it was queued', async () => {
+    database
+      .prepare(
+        "INSERT INTO filters (id, account_id, name, forward_to_json, enabled, created_at) VALUES ('f1', 'acc', 'f', '[\"x@example.com\"]', 0, ?)",
+      )
+      .bind(now)
+      .executeSync()
+    await enqueueAutomationTask(env, {
+      accountId: 'acc',
+      messageId: 'm1',
+      kind: 'forward',
+      target: 'f1',
+    })
+
+    const run = await drainAutomationTasks(env, { now: Math.floor(Date.now() / 1000) })
+    expect(run.processed).toBe(1)
+    expect(run.forwarded).toBe(0)
+    expect(taskRow().status).toBe('done')
+  })
+
+  it('skips a forward whose filter belongs to another account', async () => {
+    database
+      .prepare(
+        "INSERT INTO filters (id, account_id, name, forward_to_json, enabled, created_at) VALUES ('f2', 'other', 'f', '[\"x@example.com\"]', 1, ?)",
+      )
+      .bind(now)
+      .executeSync()
+    await enqueueAutomationTask(env, {
+      accountId: 'acc',
+      messageId: 'm1',
+      kind: 'forward',
+      target: 'f2',
+    })
+
+    const run = await drainAutomationTasks(env, { now: Math.floor(Date.now() / 1000) })
+    expect(run.processed).toBe(1)
+    expect(run.forwarded).toBe(0)
+    expect(taskRow().status).toBe('done')
+  })
+
   it('stops permanently when the mirror row is gone', async () => {
     database
       .prepare(

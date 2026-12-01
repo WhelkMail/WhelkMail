@@ -59,12 +59,26 @@ export async function forwardFilteredMessage(
   try {
     const loaded = await loadRaw(env, message.id)
     if (!loaded) {
-      await logForward(env, filterId, account.id, message.id, 'failed', 'Original message not available')
+      await logForward(
+        env,
+        filterId,
+        account.id,
+        message.id,
+        'failed',
+        'Original message not available',
+      ).catch(() => undefined)
       return 'failed'
     }
     const head = decoder.decode(loaded.bytes.slice(0, 8192)).toLowerCase()
     if (head.includes('x-whelkmail-forwarded:')) {
-      await logForward(env, filterId, account.id, message.id, 'skipped', 'Message already forwarded')
+      await logForward(
+        env,
+        filterId,
+        account.id,
+        message.id,
+        'skipped',
+        'Message already forwarded',
+      ).catch(() => undefined)
       return 'skipped'
     }
 
@@ -72,7 +86,14 @@ export async function forwardFilteredMessage(
     const from = toMailbox(email.from)
     const subject = email.subject?.trim() || message.subject || '(nessun oggetto)'
     if (recipients.length === 0) {
-      await logForward(env, filterId, account.id, message.id, 'failed', 'No recipients')
+      await logForward(
+        env,
+        filterId,
+        account.id,
+        message.id,
+        'failed',
+        'No recipients',
+      ).catch(() => undefined)
       return 'failed'
     }
     const originalText = bodyText(email).slice(0, 5000)
@@ -104,8 +125,6 @@ export async function forwardFilteredMessage(
       headers: [`X-WhelkMail-Forwarded: ${filterId}`],
     })
     await sendWithAccount(env, account, mime, recipients)
-    await logForward(env, filterId, account.id, message.id, 'sent')
-    return 'sent'
   } catch (error) {
     const unknown = error instanceof SmtpError && error.unknownOutcome === true
     await logForward(
@@ -115,7 +134,17 @@ export async function forwardFilteredMessage(
       message.id,
       unknown ? 'unknown' : 'failed',
       error instanceof Error ? error.message : String(error),
-    )
+    ).catch(() => undefined)
     return unknown ? 'unknown' : 'failed'
   }
+
+  // The forward was accepted by SMTP. Recording it is best effort: a database
+  // failure here must not turn the success into a retryable failure, which
+  // would send a second copy.
+  try {
+    await logForward(env, filterId, account.id, message.id, 'sent')
+  } catch (error) {
+    console.error('[forward] sent but could not record the result', error)
+  }
+  return 'sent'
 }
