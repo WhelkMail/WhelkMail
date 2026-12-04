@@ -8,6 +8,7 @@ import { useI18n } from '../i18n'
 const NAMES: Record<string, string> = {
   cloudflare: 'Cloudflare Email Routing',
   gmail: 'Gmail',
+  infomaniak: 'Infomaniak',
 }
 
 // GitHub rejects longer new-issue links; the report is pasted by hand instead.
