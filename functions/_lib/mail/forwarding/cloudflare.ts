@@ -85,10 +85,23 @@ function zoneOf(authResults: AuthResults): string | null {
 }
 
 /**
+ * The name the hop's server goes by: its reverse DNS, as the receiving server
+ * looked it up. A receiver that looks up none (Yahoo) records only the HELO
+ * name, which then stands in, but only from Cloudflare's range: a server
+ * there is Cloudflare's, and Cloudflare chooses the name it gives itself. A
+ * lookup that found nothing gives no name.
+ */
+function hopName(hop: ReceivingHop): string | null {
+  const { host, helo, ip } = hop.received
+  return host ?? (hop.reverseDns === false && inCloudflareRange(ip) ? helo : null)
+}
+
+/**
  * Email Routing's record of the alias. Every check reads only what the
  * receiving server wrote, or the header directly below its hop:
  *
- * - the hop is from Cloudflare's range and its reverse DNS is Email Routing's;
+ * - the hop is from Cloudflare's range and its reverse DNS is Email Routing's
+ *   (see `hopName`);
  * - SPF passed, and the envelope sender's domain is the zone;
  * - Cloudflare's signatures as the zone and as Email Routing passed;
  * - the first `Received` below the hop is Email Routing's, and its `for`
@@ -98,9 +111,10 @@ function zoneOf(authResults: AuthResults): string | null {
  * `zone-signature`, `forwarder-signature`, `routing-received`, `alias`).
  */
 function validate({ headers, hop }: ForwarderContext & { hop: ReceivingHop }): ForwarderRecord | ForwarderFailed {
-  const { host, ip } = hop.received
-  if (!inCloudflareRange(ip) || !isRoutingHost(host)) {
-    return { failed: 'hop', detail: `${host ?? 'unknown'} [${ip ?? 'unknown'}]` }
+  const { ip } = hop.received
+  const name = hopName(hop)
+  if (!inCloudflareRange(ip) || !isRoutingHost(name)) {
+    return { failed: 'hop', detail: `${name ?? 'unknown'} [${ip ?? 'unknown'}]` }
   }
   if (!hop.authResults) {
     return { failed: 'verdict' }

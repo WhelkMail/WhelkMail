@@ -39,6 +39,12 @@ export interface ReceivingHop {
   received: ReceivedHeader
   /** The receiving server's own `Authentication-Results`, if it wrote one. */
   authResults: AuthResults | null
+  /**
+   * False when the receiving server looks up no reverse DNS at all (Yahoo), so
+   * `received.host` is always null. A host of null otherwise means the lookup
+   * found nothing.
+   */
+  reverseDns?: boolean
 }
 
 export interface Receiver {
