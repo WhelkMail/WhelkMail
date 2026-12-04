@@ -271,7 +271,13 @@ export function parseAuthResults(value: string): AuthResults {
     }
     const props: Record<string, string> = {}
     // Quoted strings are placeholders here, so a key can't be read from inside one.
-    for (const prop of part.slice(verdict[0].length).matchAll(new RegExp(`([a-z0-9_-]+\\.[a-z0-9_.-]+)\\s*=\\s*((?:\\uE001\\d+\\uE001|[^\\s;\\uE001])+)`, 'gi'))) {
+    const rest = part.slice(verdict[0].length)
+    for (const prop of rest.matchAll(new RegExp(`([a-z0-9_-]+\\.[a-z0-9_.-]+)\\s*=\\s*((?:\\uE001\\d+\\uE001|[^\\s;\\uE001])+)`, 'gi'))) {
+      // A value that whitespace splits before an `@` is only part of an
+      // address, and isn't read rather than misread.
+      if (/^\s+@/.test(rest.slice(prop.index + prop[0].length))) {
+        continue
+      }
       props[prop[1].toLowerCase()] = plain(prop[2], lexed)
     }
     results.push({ method: verdict[1].toLowerCase(), result: verdict[2].toLowerCase(), props })
@@ -291,4 +297,20 @@ export function dkimDomain(result: AuthResult): string | null {
   const identity = result.props['header.i']
   const domain = result.props['header.d'] ?? (identity?.includes('@') ? identity.slice(identity.lastIndexOf('@') + 1) : null)
   return domain ? domain.toLowerCase().replace(/\.$/, '') : null
+}
+
+/**
+ * Domain of an `smtp.mailfrom` value: either an address with one `@` and a
+ * local part before it, or just a domain, which RFC 8601 allows (Yahoo and
+ * Infomaniak write just the domain). Lower case, without a trailing dot; null
+ * for anything else, such as `@domain` or `user@@domain`.
+ */
+export function mailFromDomain(value: string): string | null {
+  const parts = value.trim().toLowerCase().split('@')
+  if (parts.length > 2 || parts[0] === '') {
+    return null
+  }
+  const domain = parts[parts.length - 1]
+  // Checked before the trailing dot comes off, so one ending in two isn't taken.
+  return HOSTNAME.test(domain) ? domain.replace(/\.$/, '') : null
 }

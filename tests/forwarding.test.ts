@@ -7,7 +7,7 @@ import {
   findReceivingHop,
   forwardingVerdicts,
 } from '../functions/_lib/mail/forwarding'
-import { dkimDomain, parseAuthResults, parseReceived } from '../functions/_lib/mail/forwarding/headers'
+import { dkimDomain, mailFromDomain, parseAuthResults, parseReceived } from '../functions/_lib/mail/forwarding/headers'
 import { aliasAddresses, parseHeaders, verifiedDomains } from '../functions/_lib/mail/parse'
 import { type ForwarderVerdict, failedForwards, governedForwarded } from '../shared/forwarding'
 import { pickDomainAlias, pickReplyAccount } from '../shared/from-address'
@@ -222,6 +222,35 @@ describe('parseAuthResults', () => {
     const parsed = parseAuthResults('mx.cloudflare.net 1; dkim=pass header.d=Mydomain.Example. header.s=s1')
     expect(parsed.authservId).toBe('mx.cloudflare.net')
     expect(dkimDomain(parsed.results[0])).toBe('mydomain.example')
+  })
+})
+
+describe('parseAuthResults with an address split by whitespace', () => {
+  it('doesn’t read the part before the @ as a whole value', () => {
+    const parsed = parseAuthResults('mx.example; spf=pass smtp.mailfrom=mydomain.example @otherdomain.example; dkim=pass header.d=mydomain.example')
+    expect(parsed.results[0].props['smtp.mailfrom']).toBeUndefined()
+    expect(parsed.results[1].props['header.d']).toBe('mydomain.example')
+  })
+})
+
+describe('mailFromDomain', () => {
+  it('reads the domain of an address, or a bare domain', () => {
+    expect(mailFromDomain('cfbounces+ndrdrop@mydomain.example')).toBe('mydomain.example')
+    expect(mailFromDomain('SRS0=-Nk3=gj=go.onshape.example=bounce@MyDomain.Example.')).toBe('mydomain.example')
+    // Yahoo and Infomaniak leave out the local part.
+    expect(mailFromDomain('mydomain.example')).toBe('mydomain.example')
+  })
+
+  it('gives no domain for an address with no local part or more than one @', () => {
+    for (const value of ['@mydomain.example', 'user@@mydomain.example', 'a@b@mydomain.example']) {
+      expect(mailFromDomain(value)).toBeNull()
+    }
+  })
+
+  it('gives no domain for anything else', () => {
+    for (const value of ['', 'postmaster', 'user@', 'user@not a domain', '@', 'mydomain.example..', 'user@mydomain.example..']) {
+      expect(mailFromDomain(value)).toBeNull()
+    }
   })
 })
 

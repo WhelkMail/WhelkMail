@@ -1,5 +1,4 @@
-import { domainOf } from '../../../../shared/from-address'
-import { type AuthResult, type AuthResults, dkimDomain, parseReceived } from './headers'
+import { type AuthResult, type AuthResults, dkimDomain, mailFromDomain, parseReceived } from './headers'
 import type { Forwarder, ForwarderContext, ForwarderFailed, ForwarderRecord, ReceivingHop } from './index'
 import { inRange } from './ip'
 
@@ -82,8 +81,7 @@ function identify({ headers, hop }: ForwarderContext): { scope: string[] | null 
 function zoneOf(authResults: AuthResults): string | null {
   const spf = authResults.results.find((result) => result.method === 'spf')
   const mailFrom = spf?.result === 'pass' ? spf.props['smtp.mailfrom'] : undefined
-  const zone = mailFrom ? domainOf(mailFrom).replace(/\.$/, '') : ''
-  return zone === '' ? null : zone
+  return mailFrom ? mailFromDomain(mailFrom) : null
 }
 
 /**

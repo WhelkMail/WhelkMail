@@ -68,6 +68,13 @@ describe('Cloudflare Email Routing forwarder', () => {
     expect(forwardingVerdicts(email)).toEqual(record('onshape@mydomain.example'))
   })
 
+  it('reads the zone from an smtp.mailfrom without a local part', async () => {
+    const email = await forward({
+      verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=mydomain.example',
+    })
+    expect(forwardingVerdicts(email)).toEqual(record('proxmox@mydomain.example'))
+  })
+
   it.each([
     ['cloudflare-email.org', '104.30.4.10'],
     ['cloudflare-email.com', '104.30.12.10'],
@@ -120,6 +127,7 @@ describe('Cloudflare Email Routing forwarder', () => {
       ['a hop outside Cloudflare’s range', { hop: 'Received: from i-ba.cloudflare-email.net (i-ba.cloudflare-email.net. [198.51.100.7]) by mx.google.com with ESMTPS id c; date' }, 'hop'],
       ['a hop from Email Sending', { hop: 'Received: from i-ba.cloudflare-email.net (bg-bag.cloudflare-smtp.net. [104.30.16.106]) by mx.google.com with ESMTPS id c; date' }, 'hop'],
       ['a hop with no reverse DNS name', { hop: 'Received: from i-ba.cloudflare-email.net (unknown [104.30.8.10]) by mx.google.com with ESMTPS id c; date' }, 'hop'],
+      ['an smtp.mailfrom split by whitespace before its @', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=mydomain.example @otherdomain.example' }, 'spf'],
       ['failing SPF', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=softfail smtp.mailfrom=cfbounces+ndrdrop@mydomain.example' }, 'spf'],
       ['no signature as the zone', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@mydomain.example' }, 'zone-signature'],
       ['a failing signature as the zone', { verdict: 'Authentication-Results: mx.google.com; dkim=fail header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@mydomain.example' }, 'zone-signature'],
