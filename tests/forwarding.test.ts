@@ -225,6 +225,14 @@ describe('parseAuthResults', () => {
   })
 })
 
+describe('parseAuthResults with an address split by whitespace', () => {
+  it('doesn’t read the part before the @ as a whole value', () => {
+    const parsed = parseAuthResults('mx.example; spf=pass smtp.mailfrom=mydomain.example @otherdomain.example; dkim=pass header.d=mydomain.example')
+    expect(parsed.results[0].props['smtp.mailfrom']).toBeUndefined()
+    expect(parsed.results[1].props['header.d']).toBe('mydomain.example')
+  })
+})
+
 describe('mailFromDomain', () => {
   it('reads the domain of an address, or a bare domain', () => {
     expect(mailFromDomain('cfbounces+ndrdrop@mydomain.example')).toBe('mydomain.example')
@@ -234,7 +242,7 @@ describe('mailFromDomain', () => {
   })
 
   it('gives no domain for anything else', () => {
-    for (const value of ['', 'postmaster', 'user@', 'user@not a domain', '@']) {
+    for (const value of ['', 'postmaster', 'user@', 'user@not a domain', '@', 'mydomain.example..', 'user@mydomain.example..']) {
       expect(mailFromDomain(value)).toBeNull()
     }
   })

@@ -271,7 +271,13 @@ export function parseAuthResults(value: string): AuthResults {
     }
     const props: Record<string, string> = {}
     // Quoted strings are placeholders here, so a key can't be read from inside one.
-    for (const prop of part.slice(verdict[0].length).matchAll(new RegExp(`([a-z0-9_-]+\\.[a-z0-9_.-]+)\\s*=\\s*((?:\\uE001\\d+\\uE001|[^\\s;\\uE001])+)`, 'gi'))) {
+    const rest = part.slice(verdict[0].length)
+    for (const prop of rest.matchAll(new RegExp(`([a-z0-9_-]+\\.[a-z0-9_.-]+)\\s*=\\s*((?:\\uE001\\d+\\uE001|[^\\s;\\uE001])+)`, 'gi'))) {
+      // A value that whitespace splits before an `@` is only part of an
+      // address, and isn't read rather than misread.
+      if (/^\s+@/.test(rest.slice(prop.index + prop[0].length))) {
+        continue
+      }
       props[prop[1].toLowerCase()] = plain(prop[2], lexed)
     }
     results.push({ method: verdict[1].toLowerCase(), result: verdict[2].toLowerCase(), props })
@@ -300,6 +306,7 @@ export function dkimDomain(result: AuthResult): string | null {
  * when what's left isn't a domain name.
  */
 export function mailFromDomain(value: string): string | null {
-  const domain = (value.includes('@') ? value.slice(value.lastIndexOf('@') + 1) : value).trim().replace(/\.$/, '').toLowerCase()
-  return HOSTNAME.test(domain) ? domain : null
+  const domain = (value.includes('@') ? value.slice(value.lastIndexOf('@') + 1) : value).trim().toLowerCase()
+  // Checked before the trailing dot comes off, so one ending in two isn't taken.
+  return HOSTNAME.test(domain) ? domain.replace(/\.$/, '') : null
 }
