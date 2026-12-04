@@ -6,6 +6,7 @@ import { gmail } from './gmail'
 import { type AuthResults, type ReceivedHeader } from './headers'
 import { inRange } from './ip'
 import { failureReport } from './report'
+import { yahoo } from './yahoo'
 
 /**
  * Validating forwarding headers against the forwarder that wrote them.
@@ -100,7 +101,7 @@ export interface Forwarder {
 }
 
 /** Receiving providers with known hop formats. Added one per provider. */
-export const RECEIVERS: Receiver[] = [gmail]
+export const RECEIVERS: Receiver[] = [gmail, yahoo]
 
 /** Forwarders with provider-specific checks. */
 export const FORWARDERS: Forwarder[] = [cloudflare]
