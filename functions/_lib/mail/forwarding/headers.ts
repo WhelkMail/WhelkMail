@@ -292,3 +292,14 @@ export function dkimDomain(result: AuthResult): string | null {
   const domain = result.props['header.d'] ?? (identity?.includes('@') ? identity.slice(identity.lastIndexOf('@') + 1) : null)
   return domain ? domain.toLowerCase().replace(/\.$/, '') : null
 }
+
+/**
+ * Domain of an `smtp.mailfrom` value: the part after its last `@`, or the
+ * whole value when it has no local part, which RFC 8601 allows (Yahoo and
+ * Infomaniak write just the domain). Lower case, without a trailing dot; null
+ * when what's left isn't a domain name.
+ */
+export function mailFromDomain(value: string): string | null {
+  const domain = (value.includes('@') ? value.slice(value.lastIndexOf('@') + 1) : value).trim().replace(/\.$/, '').toLowerCase()
+  return HOSTNAME.test(domain) ? domain : null
+}

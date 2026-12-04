@@ -68,6 +68,13 @@ describe('Cloudflare Email Routing forwarder', () => {
     expect(forwardingVerdicts(email)).toEqual(record('onshape@mydomain.example'))
   })
 
+  it('reads the zone from an smtp.mailfrom without a local part', async () => {
+    const email = await forward({
+      verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=mydomain.example',
+    })
+    expect(forwardingVerdicts(email)).toEqual(record('proxmox@mydomain.example'))
+  })
+
   it.each([
     ['cloudflare-email.org', '104.30.4.10'],
     ['cloudflare-email.com', '104.30.12.10'],
