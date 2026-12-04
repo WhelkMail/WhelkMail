@@ -4,6 +4,7 @@ import { domainOf } from '../../../../shared/from-address'
 import { cloudflare } from './cloudflare'
 import { gmail } from './gmail'
 import { type AuthResults, type ReceivedHeader } from './headers'
+import { infomaniak } from './infomaniak'
 import { inRange } from './ip'
 import { failureReport } from './report'
 import { yahoo } from './yahoo'
@@ -108,7 +109,7 @@ export interface Forwarder {
 }
 
 /** Receiving providers with known hop formats. Added one per provider. */
-export const RECEIVERS: Receiver[] = [gmail, yahoo]
+export const RECEIVERS: Receiver[] = [gmail, yahoo, infomaniak]
 
 /** Forwarders with provider-specific checks. */
 export const FORWARDERS: Forwarder[] = [cloudflare]

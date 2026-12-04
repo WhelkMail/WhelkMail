@@ -9,6 +9,7 @@ const NAMES: Record<string, string> = {
   cloudflare: 'Cloudflare Email Routing',
   gmail: 'Gmail',
   yahoo: 'Yahoo Mail',
+  infomaniak: 'Infomaniak',
 }
 
 // GitHub rejects longer new-issue links; the report is pasted by hand instead.
