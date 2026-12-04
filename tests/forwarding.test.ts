@@ -241,6 +241,12 @@ describe('mailFromDomain', () => {
     expect(mailFromDomain('mydomain.example')).toBe('mydomain.example')
   })
 
+  it('gives no domain for an address with no local part or more than one @', () => {
+    for (const value of ['@mydomain.example', 'user@@mydomain.example', 'a@b@mydomain.example']) {
+      expect(mailFromDomain(value)).toBeNull()
+    }
+  })
+
   it('gives no domain for anything else', () => {
     for (const value of ['', 'postmaster', 'user@', 'user@not a domain', '@', 'mydomain.example..', 'user@mydomain.example..']) {
       expect(mailFromDomain(value)).toBeNull()

@@ -300,13 +300,17 @@ export function dkimDomain(result: AuthResult): string | null {
 }
 
 /**
- * Domain of an `smtp.mailfrom` value: the part after its last `@`, or the
- * whole value when it has no local part, which RFC 8601 allows (Yahoo and
+ * Domain of an `smtp.mailfrom` value: either an address with one `@` and a
+ * local part before it, or just a domain, which RFC 8601 allows (Yahoo and
  * Infomaniak write just the domain). Lower case, without a trailing dot; null
- * when what's left isn't a domain name.
+ * for anything else, such as `@domain` or `user@@domain`.
  */
 export function mailFromDomain(value: string): string | null {
-  const domain = (value.includes('@') ? value.slice(value.lastIndexOf('@') + 1) : value).trim().toLowerCase()
+  const parts = value.trim().toLowerCase().split('@')
+  if (parts.length > 2 || parts[0] === '') {
+    return null
+  }
+  const domain = parts[parts.length - 1]
   // Checked before the trailing dot comes off, so one ending in two isn't taken.
   return HOSTNAME.test(domain) ? domain.replace(/\.$/, '') : null
 }
