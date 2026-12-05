@@ -5,6 +5,7 @@ import { parseHeaders } from '../functions/_lib/mail/parse'
 // Infomaniak's view of a message forwarded by Cloudflare Email Routing, from
 // real samples (#10), top down, with addresses replaced and signatures left out.
 interface Delivery {
+  returnPath?: string
   above?: string[]
   delivery?: string
   dkim?: string | null
@@ -15,6 +16,7 @@ interface Delivery {
 }
 
 const delivered = ({
+  returnPath = 'Return-Path: <SRS0=hQ8s=xj=live.example=friend@mydomain.example>',
   above = [],
   delivery = 'Received: from smtp-4-9000.mail.infomaniak.ch ([10.7.10.1]) by mda-4-0436.mail.infomaniak.ch with LMTP id 8LLdDBMjYWlXMwEAbmDlNQ (envelope-from <SRS0=hQ8s=xj=live.example=friend@mydomain.example>) for <me@inbox.example>; Wed, 02 Dec 2026 18:32:04 +0100',
   dkim = 'Authentication-Results: mx.infomaniak.com; dkim=pass (2048-bit key; unprotected) header.d=mydomain.example header.i=@mydomain.example header.a=rsa-sha256 header.s=cf2024-1 header.b=P2x1thB/; dkim=pass (2048-bit key; secure) header.d=cloudflare-email.net header.i=@cloudflare-email.net header.a=rsa-sha256 header.s=cf2024-1 header.b=XaYHG/sn; dkim=pass (2048-bit key; unprotected) header.d=live.example header.i=@live.example header.a=rsa-sha256 header.s=selector1 header.b=mr+JOHNh; dkim-atps=neutral',
@@ -25,7 +27,7 @@ const delivered = ({
 }: Delivery = {}) =>
   parseHeaders(
     [
-      'Return-Path: <SRS0=hQ8s=xj=live.example=friend@mydomain.example>',
+      returnPath,
       'Delivered-To: me@inbox.example',
       ...above,
       delivery,
@@ -74,8 +76,30 @@ describe('Infomaniak receiver', () => {
       ['no SPF result', { spf: null }],
       ['no DKIM result', { dkim: null }],
       ['a forged result in place of the SPF one', { spf: null, sender: [FORGED] }],
+      ['an SPF result for a domain other than the Return-Path’s', { spf: 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example' }],
+      ['an SPF result for an address on another domain', { spf: 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=bounce@otherdomain.example' }],
+      ['an empty Return-Path', { returnPath: 'Return-Path: <>' }],
+      ['a second Return-Path above the delivery', { above: ['Return-Path: <bounce@otherdomain.example>'] }],
     ])('with %s', async (_, options) => {
       expect(forwardingVerdicts(await delivered(options))).toEqual(failedCheck('verdict'))
+    })
+  })
+
+  // Infomaniak leaving its SPF result out and a forged one arriving in its
+  // place, directly above the spam filter headers, where position alone can't
+  // tell them apart.
+  describe('with a forged result in place of a missing SPF one', () => {
+    it('refuses one for another zone that Cloudflare signed for', async () => {
+      const dkim =
+        'Authentication-Results: mx.infomaniak.com; dkim=pass header.d=mydomain.example header.s=cf2024-1; dkim=pass header.d=cloudflare-email.net header.s=cf2024-1; dkim=pass header.d=otherdomain.example header.s=cf2024-1'
+      const spf = 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example'
+      expect(forwardingVerdicts(await delivered({ dkim, spf }))).toEqual(failedCheck('verdict'))
+    })
+
+    it('can only vouch for the envelope Infomaniak recorded', async () => {
+      const spf = 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=mydomain.example'
+      const returnPath = 'Return-Path: <bounce@otherdomain.example>'
+      expect(forwardingVerdicts(await delivered({ spf, returnPath }))).toEqual(failedCheck('verdict'))
     })
   })
 
@@ -89,6 +113,7 @@ describe('Infomaniak receiver', () => {
       expect(results).toHaveLength(2)
       expect(results[0]).toContain('dkim=pass')
       expect(results[1]).toContain('spf=fail')
+      expect(verdict.failure!.report).toMatch(/^Return-Path: /m)
     })
 
     it('includes every result at the end when the verdict is refused', async () => {
