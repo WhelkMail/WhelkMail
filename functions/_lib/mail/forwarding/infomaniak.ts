@@ -104,4 +104,25 @@ function findHop(headers: Header[]): ReceivingHop | null {
  */
 const recognises = (headers: Header[]): boolean => infomaniakHop(headers) !== null
 
-export const infomaniak: Receiver = { id: 'infomaniak', findHop, recognises }
+/**
+ * The results the verdict is read from, outside the report's window: every
+ * `Authentication-Results` between the delivery and the hop, Infomaniak's
+ * below the hop, and the last one in the message, so a missing, extra or
+ * misplaced result shows in the report.
+ */
+function reported(headers: Header[]): number[] {
+  const found = infomaniakHop(headers)
+  if (!found) {
+    return []
+  }
+  const last = headers.findLastIndex((header) => header.key === 'authentication-results')
+  return headers.flatMap((header, index) =>
+    header.key === 'authentication-results' &&
+    ((index > found.delivery && index < found.index) ||
+      (index > found.index && (index === last || parseAuthResults(header.value).authservId === INFOMANIAK_AUTHSERV_ID)))
+      ? [index]
+      : [],
+  )
+}
+
+export const infomaniak: Receiver = { id: 'infomaniak', findHop, recognises, reported }
