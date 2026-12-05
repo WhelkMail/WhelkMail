@@ -79,6 +79,27 @@ describe('Infomaniak receiver', () => {
     })
   })
 
+  describe('failure report', () => {
+    const ownResults = (report: string) => report.split('\n').filter((line) => line.startsWith('Authentication-Results: mx.infomaniak.com;'))
+
+    it('includes both of Infomaniak’s results when a check fails', async () => {
+      const [verdict] = forwardingVerdicts(await delivered({ spf: 'Authentication-Results: mx.infomaniak.com; spf=fail smtp.mailfrom=mydomain.example' }))
+      expect(verdict.failure?.check).toBe('spf')
+      const results = ownResults(verdict.failure!.report)
+      expect(results).toHaveLength(2)
+      expect(results[0]).toContain('dkim=pass')
+      expect(results[1]).toContain('spf=fail')
+    })
+
+    it('includes every result at the end when the verdict is refused', async () => {
+      const [verdict] = forwardingVerdicts(await delivered({ after: ['Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example'] }))
+      expect(verdict.failure?.check).toBe('verdict')
+      const results = ownResults(verdict.failure!.report)
+      expect(results).toHaveLength(3)
+      expect(results[2]).toContain('spf=pass')
+    })
+  })
+
   it('doesn’t recognise a hop below another server’s', async () => {
     const email = await delivered({ above: ['Received: from mail.attacker.example (mail.attacker.example [198.51.100.7]) by mx.attacker.example with ESMTPS id x; date'] })
     expect(findReceivingHop(email.headers)).toBeNull()
