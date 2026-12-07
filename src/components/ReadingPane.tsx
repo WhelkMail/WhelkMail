@@ -358,7 +358,7 @@ export function ReadingPane({
           >
             <Tag size={17} />
           </summary>
-          <div className="absolute left-0 z-30 mt-1 w-60 max-w-[calc(100vw-1rem)] rounded-xl border border-line bg-white p-2 shadow-lg">
+          <div className="absolute left-0 z-30 mt-1 max-h-[60vh] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-line bg-white p-2 shadow-lg">
             {labels.length === 0 ? (
               <p className="px-2 py-1 text-xs text-muted">{t('reading.noLabels')}</p>
             ) : (

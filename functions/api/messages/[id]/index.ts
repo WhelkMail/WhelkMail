@@ -2,6 +2,7 @@ import type { AttachmentMeta, Folder, Mailbox, MessageDetail } from '../../../..
 import { getAccountRow, type MessageRow } from '../../../_lib/db'
 import type { Env } from '../../../_lib/env'
 import { fail, json } from '../../../_lib/http'
+import { labelsForMessageThread } from '../../../_lib/labels'
 import { isSchemaError } from '../../../_lib/schema'
 import { loadRaw } from '../../../_lib/mail/load'
 import { markMessageSeen } from '../../../_lib/mail/imap'
@@ -115,10 +116,7 @@ async function relayDetail(env: Env, id: string): Promise<MessageDetail | null> 
   const attachments = parseJson<AttachmentMeta[]>(row.attachments_json, [])
   let labelIds: string[] = []
   try {
-    const labels = await env.DB.prepare('SELECT label_id FROM message_labels WHERE message_id = ?')
-      .bind(id)
-      .all<{ label_id: string }>()
-    labelIds = labels.results.map((item) => item.label_id)
+    labelIds = await labelsForMessageThread(env, id)
   } catch (error) {
     if (!isSchemaError(error)) {
       throw error
@@ -171,12 +169,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   const attachments = attachmentMeta(email)
   let labelIds: string[] = []
   try {
-    const labels = await context.env.DB.prepare(
-      'SELECT label_id FROM message_labels WHERE message_id = ?',
-    )
-      .bind(id)
-      .all<{ label_id: string }>()
-    labelIds = labels.results.map((row) => row.label_id)
+    labelIds = await labelsForMessageThread(context.env, id)
   } catch (error) {
     if (!isSchemaError(error)) {
       throw error

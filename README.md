@@ -48,7 +48,7 @@ Connect Gmail, Outlook, iCloud, Fastmail, Yahoo or a custom domain and get a fam
 - Gmail-style conversations (RFC `References` when available, subject fallback otherwise): one list row per thread showing the senders and the message count (`Mario, Luca +2  5`), and a reading pane that stacks every message of the thread (your replies included) as a one-line header you can click to expand. Threads are per account and every standard view is grouped: inbox, sent, spam, label views and search results. Drafts are the exception: each draft is listed on its own.
 - HTML bodies in a sandboxed frame with optional remote images; attachment indicators from `BODYSTRUCTURE` without downloading the body up front.
 - Rich text composer with bold, lists, links and quotes; the default rich/plain format is saved per device, so desktop and phone can differ. Drafts keep their HTML.
-- Installable PWA, mobile drawer layout and Web Push notifications with per-account/folder preferences.
+- Installable PWA, mobile drawer layout and Web Push notifications with per-account/folder preferences; clicking a notification opens that message, not the inbox.
 - English by default, Italian available; the dictionary is extensible.
 
 ### Accounts and sending
@@ -62,7 +62,7 @@ Connect Gmail, Outlook, iCloud, Fastmail, Yahoo or a custom domain and get a fam
 
 ### Organization
 
-- Gmail-style labels shared across all accounts, with a label view that collects messages from Inbox, Sent, Drafts and Spam.
+- Gmail-style labels shared across all accounts, with a label view that collects messages from Inbox, Sent, Drafts and Spam. The list and the reading pane both show the labels of the whole conversation, and toggling one applies it to the thread.
 - Per-account incoming labels applied automatically.
 - Contacts with search, edit, CSV import/export and recipient autocomplete in To/Cc/Bcc. Each contact has first/last name, email, phone, company, job title, address, website, birthday, additional emails/phones and notes. **vCard import auto-detects 3.0/4.0**, export defaults to vCard 3.0 with optional 4.0, and CSV stays available. Recipients of sent messages are added to **Other contacts** for autocomplete (on by default; Settings → General switches to manual only). Typing an unknown address offers **Add … to contacts** in the autocomplete menu, and replying to an unknown sender adds it silently. Contacts live in D1, so they do not need R2 or Drive.
 - Signatures: one shared signature or a different signature per account, with rich-text formatting.

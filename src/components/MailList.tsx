@@ -758,15 +758,20 @@ export function MailList({
                         </span>
                       ) : null}
                     </div>
-                    <p className="truncate text-sm">
-                      <span className={cn('text-slate-700', message.unread && 'font-medium')}>
+                    <div className="flex min-w-0 items-center gap-1.5 text-sm">
+                      <span
+                        className={cn(
+                          'min-w-0 truncate text-slate-700',
+                          message.unread && 'font-medium',
+                        )}
+                      >
                         {message.subject || t('list.noSubject')}
                       </span>
                       {messageLabels.slice(0, 2).map((item) => (
                         <span
                           key={item.id}
                           className={cn(
-                            'ml-1.5 inline-block rounded px-1.5 py-0.5 align-middle text-[10px] font-medium',
+                            'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
                             labelStyle(item.color),
                           )}
                         >
@@ -774,14 +779,14 @@ export function MailList({
                         </span>
                       ))}
                       {messageLabels.length > 2 ? (
-                        <span className="ml-1 text-[10px] text-muted">
+                        <span className="shrink-0 text-[10px] text-muted">
                           +{messageLabels.length - 2}
                         </span>
                       ) : null}
                       {message.snippet ? (
-                        <span className="text-muted"> — {message.snippet}</span>
+                        <span className="min-w-0 truncate text-muted">— {message.snippet}</span>
                       ) : null}
-                    </p>
+                    </div>
                   </div>
                   <div className="flex flex-col items-end gap-1 text-[11px] text-muted">
                     <span>{formatDate(message.date, locale)}</span>

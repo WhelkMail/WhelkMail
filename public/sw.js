@@ -180,10 +180,17 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close()
   const target = new URL(event.notification.data?.url || '/', self.location.origin).href
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
+      // Reuse the already-open app instead of opening a second window. A push
+      // notification must land on the message even when the PWA is in the
+      // foreground or was left on another folder.
       for (const client of clients) {
-        if (client.url === target && 'focus' in client) {
-          return client.focus()
+        if (new URL(client.url).origin === self.location.origin) {
+          await client.focus()
+          if (client.url !== target && 'navigate' in client) {
+            await client.navigate(target)
+          }
+          return
         }
       }
       return self.clients.openWindow(target)

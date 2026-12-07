@@ -1,4 +1,5 @@
 import type { Folder } from '../../../shared/types'
+import { messageLink } from '../../../shared/message-link'
 import { syncIntervalDue } from '../../../shared/sync-interval'
 import { listAccountRows } from '../../_lib/db'
 import { deleteArchivedMessage } from '../../_lib/deletion'
@@ -164,7 +165,7 @@ export async function runScheduledTasks(
           const payload = {
             title,
             body: row.subject || '(nessun oggetto)',
-            url: `/?message=${encodeURIComponent(row.id)}`,
+            url: messageLink(folder, row.id, account.id),
             tag: row.id,
           }
           for (const subscription of subscriptions.results) {

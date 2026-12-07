@@ -343,7 +343,7 @@ IMAP accounts use external storage only when body archiving is enabled per accou
 
 Messages carry `accountId`, `accountName` and `accountEmail`. The unified view shows a deterministic color label per connected address, and the account bar filters by address. This is address-level labeling, not alias-level labeling.
 
-Custom labels are separate and user-defined, shared across accounts. They can be created from the sidebar or from the filter editor. Clicking a label opens a label view: the API reads `message_labels`, groups the assigned message ids by account and folder, fetches those IMAP UIDs directly from the provider and merges them with relay messages. The view therefore covers Inbox, Sent, Drafts and Spam across the selected accounts, like Gmail, without mirroring the whole mailbox locally. Removed or expunged messages simply disappear from the view.
+Custom labels are separate and user-defined, shared across accounts. They can be created from the sidebar or from the filter editor. Assigning or removing a label from the reading pane applies it to the whole conversation, like Gmail, and the list shows the union of the thread's labels; otherwise an older labelled message or a newer unlabelled reply made the reading pane and the list disagree. Clicking a label opens a label view: the API reads `message_labels`, groups the assigned message ids by account and folder, fetches those IMAP UIDs directly from the provider and merges them with relay messages. The view therefore covers Inbox, Sent, Drafts and Spam across the selected accounts, like Gmail, without mirroring the whole mailbox locally. Removed or expunged messages simply disappear from the view.
 
 Each account can also define an `incoming_label_id`. When the inbox is listed, every incoming message of that account receives the shared label automatically. The label is chosen while adding the account or in Settings; if it does not exist, it is created. A send-only relay account owns no mailbox: its incoming label follows the relay address and is applied to messages addressed to that alias in the IMAP mailbox that receives the forwarding.
 
@@ -353,7 +353,7 @@ When a message moves to another folder on the provider, its UID changes and the 
 
 ## 10. PWA and Web Push
 
-`public/manifest.webmanifest` and `public/sw.js` make the app installable. The service worker caches the app shell and static assets, never `/api/`, and handles `push`, `notificationclick` and `pushsubscriptionchange`.
+`public/manifest.webmanifest` and `public/sw.js` make the app installable. The service worker caches the app shell and static assets, never `/api/`, and handles `push`, `notificationclick` and `pushsubscriptionchange`. A notification click focuses the existing app window and navigates it to the message route (`/inbox/<id>`, `/drafts/<id>`, `/sent/<id>` or `/folder/<key>/<id>`), so it opens the message rather than the inbox; `/?message=<id>` links from older notifications are still recognised.
 
 Web Push works in three parts:
 

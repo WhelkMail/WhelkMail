@@ -35,6 +35,7 @@ import { syncPushSubscription } from './lib/push'
 import { syncSignature } from './lib/sync-signature'
 import { failedForwards } from '../shared/forwarding'
 import { domainOf, pickDomainAlias, pickReplyAccount } from '../shared/from-address'
+import { folderPath } from '../shared/message-link'
 import { mergePage } from '../shared/paging'
 import { pickReplySender } from './lib/sender'
 import { displayAddress, isValidEmail, nameFromEmail } from './lib/utils'
@@ -76,19 +77,6 @@ function parseSettingsTab(value: string | undefined): SettingsTab {
   return SETTINGS_TABS.find((tab) => tab === value) ?? 'accounts'
 }
 
-const FOLDER_PATHS: Record<string, string> = {
-  inbox: 'inbox',
-  sent: 'sent',
-  draft: 'drafts',
-  spam: 'spam',
-}
-
-/** Standard aliases keep their readable path; custom keys use `/folder/<key>`. */
-function folderBase(folder: Folder): string {
-  const standard = FOLDER_PATHS[folder]
-  return standard ? `/${standard}` : `/folder/${encodeURIComponent(folder)}`
-}
-
 const PATH_FOLDERS: Record<string, Folder> = {
   inbox: 'inbox',
   sent: 'sent',
@@ -98,7 +86,10 @@ const PATH_FOLDERS: Record<string, Folder> = {
 }
 
 function parseRoute(): MailRoute {
-  const accountId = new URLSearchParams(window.location.search).get('account') ?? 'all'
+  const params = new URLSearchParams(window.location.search)
+  const accountId = params.get('account') ?? 'all'
+  // Older push notifications linked to `/?message=<id>`; keep them working.
+  const legacyMessageId = params.get('message')
   const segments = window.location.pathname.split('/').filter(Boolean)
   const head = segments[0] ?? ''
   if (head === 'settings') {
@@ -126,7 +117,9 @@ function parseRoute(): MailRoute {
       view: 'mail',
       folder: 'inbox',
       labelId: decodeURIComponent(segments[1]),
-      messageId: segments[2] ? decodeURIComponent(segments[2]) : null,
+      messageId: segments[2]
+        ? decodeURIComponent(segments[2])
+        : (legacyMessageId ?? null),
       accountId,
       settingsTab: 'accounts',
     }
@@ -136,7 +129,9 @@ function parseRoute(): MailRoute {
       view: 'mail',
       folder: decodeURIComponent(segments[1]),
       labelId: null,
-      messageId: segments[2] ? decodeURIComponent(segments[2]) : null,
+      messageId: segments[2]
+        ? decodeURIComponent(segments[2])
+        : (legacyMessageId ?? null),
       accountId,
       settingsTab: 'accounts',
     }
@@ -145,7 +140,9 @@ function parseRoute(): MailRoute {
     view: 'mail',
     folder: PATH_FOLDERS[head] ?? 'inbox',
     labelId: null,
-    messageId: segments[1] ? decodeURIComponent(segments[1]) : null,
+    messageId: segments[1]
+      ? decodeURIComponent(segments[1])
+      : (legacyMessageId ?? null),
     accountId,
     settingsTab: 'accounts',
   }
@@ -169,7 +166,7 @@ function routeUrl(route: MailRoute): string {
       ? `${base}/${encodeURIComponent(route.messageId)}${suffix}`
       : `${base}${suffix}`
   }
-  const base = folderBase(route.folder)
+  const base = folderPath(route.folder)
   return route.messageId ? `${base}/${encodeURIComponent(route.messageId)}${suffix}` : `${base}${suffix}`
 }
 
@@ -215,6 +212,10 @@ export default function App() {
   const [hiddenIds, setHiddenIds] = useState<string[]>([])
   const [actionBusy, setActionBusy] = useState(false)
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(initialRoute.messageId)
+  const selectedMessageIdRef = useRef<string | null>(initialRoute.messageId)
+  useEffect(() => {
+    selectedMessageIdRef.current = selectedMessageId
+  }, [selectedMessageId])
   const [detail, setDetail] = useState<MessageDetail | null>(null)
   const [threadMessages, setThreadMessages] = useState<MessageSummary[]>([])
   const [detailLoading, setDetailLoading] = useState(false)
@@ -510,14 +511,16 @@ export default function App() {
   // A mobile PWA can stay alive for days: when it comes back to the foreground,
   // labels and filters may have changed on another device and a sync may have
   // labelled new mail. Refresh both the definitions and the list instead of
-  // showing the state captured at the last full load.
+  // showing the state captured at the last full load. `focus` and `pageshow`
+  // cover Android/iOS cases where `visibilitychange` is missed, and the open
+  // conversation is refreshed too because the reading pane is the whole mobile UI.
   useEffect(() => {
     if (auth !== 'ok') {
       return
     }
     let lastRefresh = 0
-    function onVisible() {
-      if (document.visibilityState !== 'visible') {
+    function refresh() {
+      if (document.visibilityState === 'hidden') {
         return
       }
       const now = Date.now()
@@ -531,10 +534,37 @@ export default function App() {
           setFilters(filtersResponse.filters)
         })
         .catch(() => undefined)
+      const openId = selectedMessageIdRef.current
+      if (openId) {
+        void api
+          .messageLabels(openId)
+          .then((response) => {
+            setDetail((current) =>
+              current && current.id === openId
+                ? { ...current, labelIds: response.labelIds }
+                : current,
+            )
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === openId ? { ...message, labelIds: response.labelIds } : message,
+              ),
+            )
+          })
+          .catch(() => undefined)
+      }
       setRefreshKey((key) => key + 1)
     }
+    function onVisible() {
+      refresh()
+    }
     document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+    window.addEventListener('pageshow', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+      window.removeEventListener('pageshow', onVisible)
+    }
   }, [auth])
 
   useEffect(() => {
@@ -662,9 +692,6 @@ export default function App() {
         )
         setHiddenIds((current) =>
           current.filter((id) => response.messages.some((item) => item.id === id)),
-        )
-        setSelectedMessageId((current) =>
-          current && response.messages.some((item) => item.id === current) ? current : null,
         )
       })
       .catch((error: unknown) => {
@@ -1738,8 +1765,15 @@ export default function App() {
   }
 
   async function setMessageLabels(id: string, labelIds: string[]) {
+    // Labels belong to the conversation, matching the chips the list shows and
+    // the thread-wide update the API performs.
+    const threadKey = detail?.threadKey ?? null
     setMessages((current) =>
-      current.map((message) => (message.id === id ? { ...message, labelIds } : message)),
+      current.map((message) =>
+        message.id === id || (threadKey && message.threadKey === threadKey)
+          ? { ...message, labelIds }
+          : message,
+      ),
     )
     setDetail((current) => (current && current.id === id ? { ...current, labelIds } : current))
     try {

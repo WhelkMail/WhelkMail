@@ -204,6 +204,9 @@ export const api = {
   deleteLabel(id: string): Promise<{ ok: boolean }> {
     return request(`/api/labels/${encodeURIComponent(id)}`, { method: 'DELETE' })
   },
+  messageLabels(id: string): Promise<{ labelIds: string[] }> {
+    return request(`/api/messages/${encodeURIComponent(id)}/labels`)
+  },
   setMessageLabels(id: string, labelIds: string[]): Promise<{ ok: boolean; labelIds: string[] }> {
     return request(`/api/messages/${encodeURIComponent(id)}/labels`, {
       method: 'PUT',
