@@ -267,19 +267,27 @@ class Masker {
 /**
  * The headers the checks read: from the receiving server's hop down to the
  * first `Received` below it, or, without a recognised hop, the top of the
- * message down to its third `Received`.
+ * message down to its third `Received`; plus the `extra` ones a receiver reads
+ * outside that window, in the message's order.
  */
-function reportedHeaders(headers: Header[], hop: ReceivingHop | null): Header[] {
-  let slice: Header[]
+function reportedHeaders(headers: Header[], hop: ReceivingHop | null, extra: number[]): Header[] {
+  let start = 0
+  let end: number
   if (hop) {
-    const below = headers.findIndex((header, index) => index > hop.index && header.key === 'received')
-    slice = headers.slice(hop.index, below === -1 ? undefined : below + 1)
+    start = hop.index
+    end = headers.findIndex((header, index) => index > hop.index && header.key === 'received') + 1
   } else {
     let seen = 0
-    const end = headers.findIndex((header) => header.key === 'received' && ++seen === UNRECOGNISED_RECEIVED)
-    slice = headers.slice(0, end === -1 ? undefined : end + 1)
+    end = headers.findIndex((header) => header.key === 'received' && ++seen === UNRECOGNISED_RECEIVED) + 1
   }
-  return slice.filter((header) => REPORTED.has(header.key))
+  const indices = new Set(extra.filter((index) => index >= 0 && index < headers.length))
+  for (let index = start; index < (end === 0 ? headers.length : end); index++) {
+    indices.add(index)
+  }
+  return [...indices]
+    .sort((a, b) => a - b)
+    .map((index) => headers[index])
+    .filter((header) => REPORTED.has(header.key))
 }
 
 export interface FailureReport {
@@ -294,15 +302,18 @@ export interface FailureReport {
 export function failureReport({
   headers,
   hop,
+  extra = [],
   detail,
   keepIp,
 }: {
   headers: Header[]
   hop: ReceivingHop | null
+  /** Headers the receiver reads outside the report's window, by index. */
+  extra?: number[]
   detail: string | null
   keepIp: (ip: string) => boolean
 }): FailureReport {
-  const lines = reportedHeaders(headers, hop).map(
+  const lines = reportedHeaders(headers, hop, extra).map(
     (header) => `${header.originalKey ?? header.key}: ${cutValues(header.value.replace(/\s+/g, ' ').trim())}`,
   )
   // Only the receiving server's own verdict says which signatures are real.

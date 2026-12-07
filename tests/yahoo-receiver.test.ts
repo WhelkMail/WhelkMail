@@ -86,6 +86,29 @@ describe('Yahoo receiver', () => {
     expect(forwardingVerdicts(email)).toEqual(failedCheck('hop'))
   })
 
+  describe('failure report', () => {
+    const lines = (report: string) => report.split('\n')
+
+    it('includes Yahoo’s result above the hop when a check fails', async () => {
+      const [verdict] = forwardingVerdicts(await delivered({ verdict: 'Authentication-Results: mta.yahoo.com; spf=fail smtp.mailfrom=mydomain.example' }))
+      expect(verdict.failure?.check).toBe('spf')
+      const report = lines(verdict.failure!.report)
+      const own = report.findIndex((line) => line.startsWith('Authentication-Results: mta.yahoo.com;'))
+      expect(report[own]).toContain('spf=fail')
+      expect(report.some((line) => line.startsWith('Received-SPF: '))).toBe(true)
+      // In the message's order: above the hop.
+      expect(own).toBeLessThan(report.findIndex((line) => line.startsWith('Received: from 104.30.10.199')))
+    })
+
+    it('includes every result above the hop when the verdict is refused', async () => {
+      const second = 'Authentication-Results: mta.yahoo.com; spf=pass smtp.mailfrom=otherdomain.example'
+      const email = await delivered({ verdict: `Authentication-Results: mta.yahoo.com; spf=pass smtp.mailfrom=mydomain.example\r\n${second}` })
+      const [verdict] = forwardingVerdicts(email)
+      expect(verdict.failure?.check).toBe('verdict')
+      expect(lines(verdict.failure!.report).filter((line) => line.startsWith('Authentication-Results: mta.yahoo.com;'))).toHaveLength(2)
+    })
+  })
+
   it.each([
     ['another server’s hop above Yahoo’s', 'Received: from mail.attacker.example (mail.attacker.example [198.51.100.7]) by mx.attacker.example with HTTP; date'],
     ['an internal hop that isn’t Yahoo’s', 'Received: from 127.0.0.1 by mail.yahoo.com.attacker.example with HTTP; date'],

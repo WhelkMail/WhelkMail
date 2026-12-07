@@ -93,4 +93,17 @@ function findHop(headers: Header[]): ReceivingHop | null {
  */
 const recognises = (headers: Header[]): boolean => yahooHop(headers) !== null
 
-export const yahoo: Receiver = { id: 'yahoo', findHop, recognises }
+/**
+ * The headers the verdict is read from, outside the report's window: Yahoo's
+ * internal hop and everything between it and the hop, such as its own result,
+ * so a missing or extra one shows in the report.
+ */
+function reported(headers: Header[]): number[] {
+  const found = yahooHop(headers)
+  if (!found) {
+    return []
+  }
+  return headers.flatMap((_, index) => (index >= found.internal && index < found.index ? [index] : []))
+}
+
+export const yahoo: Receiver = { id: 'yahoo', findHop, recognises, reported }
