@@ -19,8 +19,10 @@ import { inRange } from './ip'
  *
  * The envelope sender is on the zone: `cfbounces+…@<zone>`, or an SRS address
  * (`SRS0=…@<zone>`) for mail from elsewhere. Cloudflare Email Sending uses the
- * same IP range from `*.cloudflare-smtp.net`, so the range alone doesn't show a
- * forward.
+ * same IP range, so the range alone doesn't show a forward. Its mail has been
+ * seen from `*.cloudflare-smtp.net`, a name the postmaster page doesn't list,
+ * so what really separates the two is Email Routing's signature and its
+ * `Received` below the hop.
  *
  * The values below are what the checks depend on; update them here if
  * Cloudflare changes its servers, addresses or signing key.
@@ -90,6 +92,13 @@ function zoneOf(authResults: AuthResults): string | null {
  * name, which then stands in, but only from Cloudflare's range: a server
  * there is Cloudflare's, and Cloudflare chooses the name it gives itself. A
  * lookup that found nothing gives no name.
+ *
+ * Source: Cloudflare's postmaster page lists `cloudflare-email.net`, `.org`
+ * and `.com` as the HELO/EHLO names of its email servers, each with a
+ * matching PTR record, and `104.30.0.0/19` and `2405:8100:c000::/38` as their
+ * outbound range
+ * (https://developers.cloudflare.com/email-routing/postmaster/#outbound-hostnames).
+ * The IPv4 range is a dedicated ARIN allocation, `CLOUDFLAREEMAIL`.
  */
 function hopName(hop: ReceivingHop): string | null {
   const { host, helo, ip } = hop.received
