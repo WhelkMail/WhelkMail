@@ -1,5 +1,5 @@
 import type { Header } from 'postal-mime'
-import { isIpAddress, parseAuthResults, parseReceived, type ReceivedHeader } from './headers'
+import { isIpAddress, parseAuthResults, parseReceived, type ReceivedHeader, spfEnvelope } from './headers'
 import type { Receiver, ReceivingHop } from './index'
 
 /**
@@ -84,7 +84,7 @@ function findHop(headers: Header[]): ReceivingHop | null {
   if (own.length !== 1) {
     return null
   }
-  return { receiver: yahoo.id, index, received, authResults: own[0], reverseDns: false }
+  return { receiver: yahoo.id, index, received, authResults: own[0], envelope: spfEnvelope(own[0]), reverseDns: false }
 }
 
 /**

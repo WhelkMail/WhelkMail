@@ -61,6 +61,23 @@ describe('Cloudflare Email Routing forwarder', () => {
     expect(forwardingVerdicts(await forward())).toEqual(record('proxmox@mydomain.example'))
   })
 
+  it('reads the envelope from the SPF result for smtp.mailfrom, after one for the HELO', async () => {
+    const verdict =
+      'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=none smtp.helo=i-ba.cloudflare-email.net; spf=pass smtp.mailfrom=cfbounces+ndrdrop@mydomain.example'
+    expect(forwardingVerdicts(await forward({ verdict }))).toEqual(record('proxmox@mydomain.example'))
+  })
+
+  // otherdomain.example's Email Routing forwards to an alias on mydomain.example,
+  // which forwards on: both zones signed, and the last forward is the one read.
+  it('validates the last forward of a chain through two zones', async () => {
+    const email = await forward({
+      verdict:
+        'Authentication-Results: mx.google.com; dkim=pass header.i=@otherdomain.example header.s=cf2024-1; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=SRS0=ab12=xj=otherdomain.example=cfbounces+ndrdrop@mydomain.example',
+      below: ['Received: from bg-bag.cloudflare-smtp.net (104.30.16.106) by cloudflare-email.net (cloudflare) id y for <test@otherdomain.example>; date'],
+    })
+    expect(forwardingVerdicts(email)).toEqual(record('proxmox@mydomain.example'))
+  })
+
   it('reads the zone from an SRS envelope sender', async () => {
     const email = await forward({
       verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; dkim=pass header.i=@onshape.example header.s=onshape7711; spf=pass (google.com: domain of srs0=-nk3=gj=go.onshape.example=bounce@mydomain.example designates 104.30.10.44 as permitted sender) smtp.mailfrom="SRS0=-Nk3=gj=go.onshape.example=bounce@mydomain.example"; dmarc=pass header.from=onshape.example',
@@ -163,18 +180,37 @@ describe('Cloudflare Email Routing forwarder', () => {
       ['only Email Sending’s signature as Cloudflare', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-smtp.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@mydomain.example' }, 'forwarder-signature'],
       ['a hop from Email Sending’s .com servers', { hop: 'Received: from a-b.cloudflare-smtp.com (a-b.cloudflare-smtp.com. [104.30.16.10]) by mx.google.com with ESMTPS id c; date' }, 'hop'],
       ['no signature as Email Routing', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@mydomain.example' }, 'forwarder-signature'],
-      ['an envelope sender on another domain than the signature', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@otherdomain.example' }, 'zone-signature'],
+      ['an envelope sender on another domain than the alias', { verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@otherdomain.example' }, 'envelope'],
       ['a different hop directly below the receiver’s', { routing: 'Received: from mail.attacker.example (198.51.100.7) by mx.attacker.example with ESMTPS id d for <proxmox@mydomain.example>; date' }, 'routing-received'],
       ['Email Routing’s hop with no for address', { routing: 'Received: from bg-bag.cloudflare-smtp.net (104.30.16.106) by cloudflare-email.net (cloudflare) id hvutSykKNXV6; date' }, 'alias'],
     ])('with %s', async (_name, overrides, check) => {
       expect(forwardingVerdicts(await forward(overrides))).toEqual(failedCheck(check))
     })
 
-    it('drops an alias on another domain than the zone', async () => {
+    it('drops an alias on another domain than the envelope sender', async () => {
       const email = await forward({
         routing: 'Received: from bg-bag.cloudflare-smtp.net (104.30.16.106) by cloudflare-email.net (cloudflare) id x for <proxmox@otherdomain.example>; date',
       })
-      expect(forwardingVerdicts(email)).toEqual(failedCheck('alias-domain'))
+      expect(forwardingVerdicts(email)).toEqual(failedCheck('envelope'))
+    })
+
+    // Another zone's forward carrying a replayed signature for mydomain.example,
+    // with Email Routing's Received forged for an alias on it: the signatures
+    // pass, but the envelope is still the other zone's.
+    it('with a replayed signature and a forged Email Routing Received', async () => {
+      const email = await forward({
+        verdict: 'Authentication-Results: mx.google.com; dkim=pass header.i=@otherdomain.example header.s=cf2024-1; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=cfbounces+ndrdrop@otherdomain.example',
+        routing: 'Received: from bg-bag.cloudflare-smtp.net (104.30.16.106) by cloudflare-email.net (cloudflare) id x for <proxmox@mydomain.example>; date',
+      })
+      expect(forwardingVerdicts(email)).toEqual(failedCheck('envelope'))
+    })
+
+    it.each([
+      ['a passing SPF result for the HELO only', 'spf=pass smtp.helo=i-ba.cloudflare-email.net'],
+      ['a passing HELO result before a failing one for the envelope', 'spf=pass smtp.helo=i-ba.cloudflare-email.net; spf=fail smtp.mailfrom=cfbounces+ndrdrop@mydomain.example'],
+    ])('with %s', async (_, spf) => {
+      const verdict = `Authentication-Results: mx.google.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; ${spf}`
+      expect(forwardingVerdicts(await forward({ verdict }))).toEqual(failedCheck('spf'))
     })
 
     it("when a sender forges Email Routing's Received under another provider's hop", async () => {

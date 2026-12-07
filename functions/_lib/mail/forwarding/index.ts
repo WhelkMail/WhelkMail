@@ -42,6 +42,12 @@ export interface ReceivingHop {
   /** The receiving server's own `Authentication-Results`, if it wrote one. */
   authResults: AuthResults | null
   /**
+   * Domain of the envelope sender, as the receiving server attests it: from its
+   * own passing SPF result for `smtp.mailfrom`. Null when it attests none, with
+   * `detail` saying what it found instead (such as `spf=fail`).
+   */
+  envelope: { domain: string | null; detail?: string }
+  /**
    * False when the receiving server looks up no reverse DNS at all (Yahoo), so
    * `received.host` is always null. A host of null otherwise means the lookup
    * found nothing.
@@ -174,7 +180,11 @@ export function forwardingVerdicts(
   return verdicts
 }
 
-/** A record only counts when its alias is on the domain the hop is tied to. */
+/**
+ * A record only counts when its alias is on the domain the hop is tied to. A
+ * forwarder that takes the domain from the alias (Cloudflare) always passes;
+ * its own checks tie the domain to the hop.
+ */
 function isTied(record: ForwarderRecord): boolean {
   const domain = record.domain.trim().toLowerCase()
   return domain !== '' && domainOf(record.alias) === domain

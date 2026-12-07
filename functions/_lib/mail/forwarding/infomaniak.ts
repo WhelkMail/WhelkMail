@@ -1,5 +1,5 @@
 import type { Header } from 'postal-mime'
-import { type AuthResults, mailFromDomain, parseAuthResults, parseReceived, type ReceivedHeader } from './headers'
+import { type AuthResults, mailFromDomain, parseAuthResults, parseReceived, type ReceivedHeader, spfEnvelope } from './headers'
 import type { Receiver, ReceivingHop } from './index'
 
 /**
@@ -121,7 +121,7 @@ function findHop(headers: Header[]): ReceivingHop | null {
     return null
   }
   const authResults: AuthResults = { authservId: INFOMANIAK_AUTHSERV_ID, results: [...above[0].results, ...below[0].results] }
-  return { receiver: infomaniak.id, index, received, authResults }
+  return { receiver: infomaniak.id, index, received, authResults, envelope: spfEnvelope(authResults) }
 }
 
 /**
