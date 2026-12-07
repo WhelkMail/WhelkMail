@@ -43,8 +43,9 @@ export interface ReceivingHop {
   authResults: AuthResults | null
   /**
    * Domain of the envelope sender, as the receiving server attests it: from its
-   * own passing SPF result for `smtp.mailfrom`. Null when it attests none, with
-   * `detail` saying what it found instead (such as `spf=fail`).
+   * own passing SPF result for `smtp.mailfrom` (Gmail, Yahoo), or from the
+   * `Return-Path` it writes at delivery (Infomaniak). Null when it attests
+   * none, with `detail` saying what it found instead (such as `spf=fail`).
    */
   envelope: { domain: string | null; detail?: string }
   /**

@@ -1,5 +1,5 @@
 import type { Header } from 'postal-mime'
-import { type AuthResults, mailFromDomain, parseAuthResults, parseReceived, type ReceivedHeader, spfEnvelope } from './headers'
+import { mailFromDomain, parseAuthResults, parseReceived, type ReceivedHeader } from './headers'
 import type { Receiver, ReceivingHop } from './index'
 
 /**
@@ -20,15 +20,10 @@ import type { Receiver, ReceivingHop } from './index'
  *   Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=<domain>   SPF only
  *   X-Spam-…, X-Infomaniak-…, X-Rspamd-…                                       spam filter headers
  *
- * The SPF result sits below the hop, where a sender's forged one would. A
- * forged `mx.infomaniak.com` result sent in testing didn't arrive (whether
- * Infomaniak or the forwarder removed it isn't known), so the SPF result is
- * only read when it is the only `mx.infomaniak.com` one below the hop and only
- * spam filter headers follow it: a forged one that did arrive makes two, and
- * nothing is trusted. The SPF result must also name the domain of the
- * `Return-Path` at the top, which Infomaniak writes at delivery, so if
- * Infomaniak ever left its own out and a forged one took its place, it could
- * only speak for the envelope Infomaniak recorded.
+ * Only what Infomaniak writes above the hop is read: its DKIM result, and the
+ * envelope sender from the `Return-Path`. The SPF result at the end sits where
+ * a sender's forged one would, so it plays no part in the verdict; it only
+ * appears in the failure report.
  *
  * The values below are what the checks depend on; update them here if
  * Infomaniak changes its headers.
@@ -42,9 +37,6 @@ const INFOMANIAK_MDA = /^mda-[a-z0-9-]+\.mail\.infomaniak\.ch$/
 
 /** Authserv-id of Infomaniak's own `Authentication-Results`. */
 const INFOMANIAK_AUTHSERV_ID = 'mx.infomaniak.com'
-
-/** Spam filter headers Infomaniak adds after its SPF result, at the end of the message. */
-const SPAM_FILTER_HEADER = /^x-(?:spam|spamd|rspamd|infomaniak)-/
 
 /**
  * Infomaniak's hop, before its verdict is looked at: the first `Received` must
@@ -80,20 +72,11 @@ function envelopeDomain(headers: Header[], delivery: number): string | null {
   return address ? mailFromDomain(address) : null
 }
 
-/** Infomaniak's own results between `from` and `to`, parsed. */
-const ownResults = (headers: Header[], from: number, to: number): AuthResults[] =>
-  headers
-    .slice(from, to)
-    .filter((header) => header.key === 'authentication-results')
-    .map((header) => parseAuthResults(header.value))
-    .filter((parsed) => parsed.authservId === INFOMANIAK_AUTHSERV_ID)
-
 /**
- * The hop at which Infomaniak accepted the message, with its verdict: the
- * DKIM results above the hop and the SPF result at the end, read as one.
- * Without exactly one of each, with anything but spam filter headers after
- * the SPF result, or with an SPF result for a domain other than the
- * `Return-Path`'s, there's no hop.
+ * The hop at which Infomaniak accepted the message, with its verdict: the one
+ * `mx.infomaniak.com` result between the delivery and the hop, and the
+ * envelope sender's domain from the `Return-Path`. Without exactly one of
+ * each, or with an empty `Return-Path`, there's no hop.
  */
 function findHop(headers: Header[]): ReceivingHop | null {
   const found = infomaniakHop(headers)
@@ -101,27 +84,16 @@ function findHop(headers: Header[]): ReceivingHop | null {
     return null
   }
   const { delivery, index, received } = found
-
-  const above = ownResults(headers, delivery + 1, index)
-  const below = ownResults(headers, index + 1, headers.length)
-  const last = headers.findLastIndex((header) => header.key === 'authentication-results')
-  const atTheEnd =
-    last > index &&
-    parseAuthResults(headers[last].value).authservId === INFOMANIAK_AUTHSERV_ID &&
-    headers.slice(last + 1).every((header) => SPAM_FILTER_HEADER.test(header.key))
-  if (above.length !== 1 || below.length !== 1 || !atTheEnd) {
-    return null
-  }
+  const own = headers
+    .slice(delivery + 1, index)
+    .filter((header) => header.key === 'authentication-results')
+    .map((header) => parseAuthResults(header.value))
+    .filter((parsed) => parsed.authservId === INFOMANIAK_AUTHSERV_ID)
   const envelope = envelopeDomain(headers, delivery)
-  const forEnvelope = below[0].results.every((result) => {
-    const mailFrom = result.method === 'spf' ? result.props['smtp.mailfrom'] : undefined
-    return mailFrom === undefined || (envelope !== null && mailFromDomain(mailFrom) === envelope)
-  })
-  if (!forEnvelope) {
+  if (own.length !== 1 || envelope === null) {
     return null
   }
-  const authResults: AuthResults = { authservId: INFOMANIAK_AUTHSERV_ID, results: [...above[0].results, ...below[0].results] }
-  return { receiver: infomaniak.id, index, received, authResults, envelope: spfEnvelope(authResults) }
+  return { receiver: infomaniak.id, index, received, authResults: own[0], envelope: { domain: envelope } }
 }
 
 /**
@@ -131,10 +103,11 @@ function findHop(headers: Header[]): ReceivingHop | null {
 const recognises = (headers: Header[]): boolean => infomaniakHop(headers) !== null
 
 /**
- * The headers the verdict is read from, outside the report's window: the
- * `Return-Path` above the delivery, every `Authentication-Results` between the
- * delivery and the hop, Infomaniak's below the hop, and the last one in the
- * message, so a missing, extra or misplaced one shows in the report.
+ * The headers shown in the report, outside its window: the `Return-Path`
+ * above the delivery and every `Authentication-Results` between the delivery
+ * and the hop, which the verdict is read from, plus Infomaniak's below the
+ * hop and the last one in the message, which it isn't, so its SPF result
+ * shows even though it isn't trusted.
  */
 function reported(headers: Header[]): number[] {
   const found = infomaniakHop(headers)

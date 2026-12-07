@@ -55,69 +55,100 @@ const failedCheck = (check: string, receiver: string | null = 'infomaniak') => [
   expect.objectContaining({ record: null, failure: expect.objectContaining({ check, receiver }) }),
 ]
 
-const FORGED = 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=mydomain.example; dkim=pass header.d=mydomain.example header.s=cf2024-1'
+// A sender's own result, below the hop, contradicting Infomaniak's.
+const FORGED = 'Authentication-Results: mx.infomaniak.com; spf=fail smtp.mailfrom=mydomain.example; dkim=fail header.d=mydomain.example header.s=cf2024-1'
+
+// Email Routing's signatures, as Infomaniak reports them above the hop.
+const SIGNED = 'Authentication-Results: mx.infomaniak.com; dkim=pass header.d=mydomain.example header.s=cf2024-1; dkim=pass header.d=cloudflare-email.net header.s=cf2024-1'
 
 describe('Infomaniak receiver', () => {
   it('validates a genuine forward', async () => {
     expect(forwardingVerdicts(await delivered())).toEqual(record)
   })
 
-  it('reads the hop and both of Infomaniak’s results as one verdict', async () => {
+  it('reads the hop, its DKIM result and the envelope from above the hop', async () => {
     const hop = findReceivingHop((await delivered()).headers)
-    expect(hop).toMatchObject({ receiver: 'infomaniak', received: { host: 'i-bdj.cloudflare-email.net', ip: '104.30.8.139' } })
+    expect(hop).toMatchObject({ receiver: 'infomaniak', received: { host: 'i-bdj.cloudflare-email.net', ip: '104.30.8.139' }, envelope: { domain: 'mydomain.example' } })
     expect(hop?.authResults?.authservId).toBe('mx.infomaniak.com')
-    expect(hop?.authResults?.results.map((result) => result.method)).toEqual(['dkim', 'dkim', 'dkim', 'dkim-atps', 'spf'])
+    expect(hop?.authResults?.results.map((result) => result.method)).toEqual(['dkim', 'dkim', 'dkim', 'dkim-atps'])
+  })
+
+  it.each([
+    ['an SRS address', 'Return-Path: <SRS0=hQ8s=xj=live.example=friend@mydomain.example>'],
+    ['a cfbounces address', 'Return-Path: <cfbounces+ndrdrop@mydomain.example>'],
+    ['the domain alone', 'Return-Path: <mydomain.example>'],
+  ])('takes the envelope from a Return-Path with %s', async (_, returnPath) => {
+    expect(forwardingVerdicts(await delivered({ returnPath }))).toEqual(record)
+  })
+
+  // The SPF result at the end sits where a sender's own would, so nothing
+  // there changes the outcome.
+  it.each<[string, Delivery]>([
+    ['no SPF result at the end', { spf: null }],
+    ['a failing one', { spf: 'Authentication-Results: mx.infomaniak.com; spf=fail smtp.mailfrom=mydomain.example' }],
+    ['one for another domain', { spf: 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example' }],
+    ['a forged one below the hop as well', { sender: [FORGED] }],
+    ['a forged one in place of it', { spf: null, sender: [FORGED] }],
+    ['another result after it', { after: ['Authentication-Results: mx.example; spf=fail smtp.mailfrom=mydomain.example'] }],
+  ])('ignores the end of the message, with %s', async (_, options) => {
+    expect(forwardingVerdicts(await delivered(options))).toEqual(record)
   })
 
   describe('gives no verdict, failing closed', () => {
     it.each<[string, Delivery]>([
-      ['a forged result that arrived next to the real one', { sender: [FORGED] }],
-      ['a result after the SPF one', { after: ['Authentication-Results: mx.example; spf=pass smtp.mailfrom=mydomain.example'] }],
-      ['no SPF result', { spf: null }],
       ['no DKIM result', { dkim: null }],
-      ['a forged result in place of the SPF one', { spf: null, sender: [FORGED] }],
-      ['an SPF result for a domain other than the Return-Path’s', { spf: 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example' }],
-      ['an SPF result for an address on another domain', { spf: 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=bounce@otherdomain.example' }],
       ['an empty Return-Path', { returnPath: 'Return-Path: <>' }],
+      ['no Return-Path', { returnPath: 'X-Placeholder: none' }],
       ['a second Return-Path above the delivery', { above: ['Return-Path: <bounce@otherdomain.example>'] }],
     ])('with %s', async (_, options) => {
       expect(forwardingVerdicts(await delivered(options))).toEqual(failedCheck('verdict'))
     })
   })
 
-  // Infomaniak leaving its SPF result out and a forged one arriving in its
-  // place, directly above the spam filter headers, where position alone can't
-  // tell them apart.
-  describe('with a forged result in place of a missing SPF one', () => {
-    it('refuses one for another zone that Cloudflare signed for', async () => {
-      const dkim =
-        'Authentication-Results: mx.infomaniak.com; dkim=pass header.d=mydomain.example header.s=cf2024-1; dkim=pass header.d=cloudflare-email.net header.s=cf2024-1; dkim=pass header.d=otherdomain.example header.s=cf2024-1'
-      const spf = 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example'
-      expect(forwardingVerdicts(await delivered({ dkim, spf }))).toEqual(failedCheck('verdict'))
+  it('fails a Return-Path on another domain than the alias', async () => {
+    const email = await delivered({ returnPath: 'Return-Path: <bounce@otherdomain.example>' })
+    expect(forwardingVerdicts(email)).toEqual(failedCheck('envelope'))
+  })
+
+  // A message sent through Email Sending, carrying replayed signatures for the
+  // zone and for Email Routing, and a forged Email Routing Received for an
+  // alias on the zone as the first one below the hop.
+  describe('with a replayed forward sent through Email Sending', () => {
+    const replay = (hop: string) =>
+      delivered({
+        returnPath: 'Return-Path: <bounce@sender.example>',
+        delivery: 'Received: from smtp-4-9000.mail.infomaniak.ch ([10.7.10.1]) by mda-4-0436.mail.infomaniak.ch with LMTP id x (envelope-from <bounce@sender.example>) for <me@inbox.example>; date',
+        dkim: SIGNED,
+        hop,
+      })
+
+    it('fails the hop check', async () => {
+      const email = await replay('Received: from bg-bag.cloudflare-smtp.net (bg-bag.cloudflare-smtp.net [104.30.16.106]) by smtp-4-9000.mail.infomaniak.ch (Postfix) with ESMTPS id x for <me@inbox.example>; date')
+      expect(forwardingVerdicts(email)).toEqual(failedCheck('hop'))
     })
 
-    it('can only vouch for the envelope Infomaniak recorded', async () => {
-      const spf = 'Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=mydomain.example'
-      const returnPath = 'Return-Path: <bounce@otherdomain.example>'
-      expect(forwardingVerdicts(await delivered({ spf, returnPath }))).toEqual(failedCheck('verdict'))
+    it('fails the envelope check even if the hop looked like Email Routing', async () => {
+      const email = await replay('Received: from i-bdj.cloudflare-email.net (i-bdj.cloudflare-email.net [104.30.8.139]) by smtp-4-9000.mail.infomaniak.ch (Postfix) with ESMTPS id x for <me@inbox.example>; date')
+      const [verdict] = forwardingVerdicts(email)
+      expect(verdict).toEqual(failedCheck('envelope')[0])
     })
   })
 
   describe('failure report', () => {
     const ownResults = (report: string) => report.split('\n').filter((line) => line.startsWith('Authentication-Results: mx.infomaniak.com;'))
 
-    it('includes both of Infomaniak’s results when a check fails', async () => {
-      const [verdict] = forwardingVerdicts(await delivered({ spf: 'Authentication-Results: mx.infomaniak.com; spf=fail smtp.mailfrom=mydomain.example' }))
-      expect(verdict.failure?.check).toBe('spf')
+    it('includes the Return-Path and both of Infomaniak’s results when a check fails', async () => {
+      const [verdict] = forwardingVerdicts(await delivered({ returnPath: 'Return-Path: <bounce@otherdomain.example>' }))
+      expect(verdict.failure?.check).toBe('envelope')
       const results = ownResults(verdict.failure!.report)
       expect(results).toHaveLength(2)
       expect(results[0]).toContain('dkim=pass')
-      expect(results[1]).toContain('spf=fail')
+      expect(results[1]).toContain('spf=pass')
       expect(verdict.failure!.report).toMatch(/^Return-Path: /m)
     })
 
     it('includes every result at the end when the verdict is refused', async () => {
-      const [verdict] = forwardingVerdicts(await delivered({ after: ['Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example'] }))
+      const [verdict] = forwardingVerdicts(await delivered({ returnPath: 'Return-Path: <>', after: ['Authentication-Results: mx.infomaniak.com; spf=pass smtp.mailfrom=otherdomain.example'] }))
       expect(verdict.failure?.check).toBe('verdict')
       const results = ownResults(verdict.failure!.report)
       expect(results).toHaveLength(3)
