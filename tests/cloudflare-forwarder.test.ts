@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { forwardingVerdicts } from '../functions/_lib/mail/forwarding'
+import { forwardingVerdicts, type Receiver } from '../functions/_lib/mail/forwarding'
+import { gmail } from '../functions/_lib/mail/forwarding/gmail'
 import { aliasAddresses, parseHeaders, verifiedDomains } from '../functions/_lib/mail/parse'
 import { pickDomainAlias, pickReplyAccount } from '../shared/from-address'
 
@@ -120,6 +121,33 @@ describe('Cloudflare Email Routing forwarder', () => {
       ].join('\r\n'),
     )
     expect(forwardingVerdicts(email)).toEqual(failed)
+  })
+
+  describe('from a receiver that looks up no reverse DNS', () => {
+    // Gmail's layout, from a receiver that records only the HELO name.
+    const noLookup: Receiver = {
+      id: 'no-lookup',
+      findHop: (headers) => {
+        const hop = gmail.findHop(headers)
+        return hop && { ...hop, reverseDns: false }
+      },
+    }
+    const helo = (name: string, ip: string) => ({ hop: `Received: from ${name} (unknown [${ip}]) by mx.google.com with ESMTPS id c; date` })
+
+    it('takes the HELO name from Cloudflare’s range', async () => {
+      expect(forwardingVerdicts(await forward(helo('i-ba.cloudflare-email.net', '104.30.8.10')), [noLookup])).toEqual(record('proxmox@mydomain.example'))
+    })
+
+    it.each([
+      ['a HELO claiming Email Routing from outside Cloudflare’s range', 'i-ba.cloudflare-email.net', '198.51.100.7'],
+      ['a HELO from Email Sending', 'bg-bag.cloudflare-smtp.net', '104.30.16.106'],
+    ])('fails closed with %s', async (_name, name, ip) => {
+      expect(forwardingVerdicts(await forward(helo(name, ip)), [noLookup])).toEqual(failedCheck('hop'))
+    })
+
+    it('still fails a receiver whose lookup found nothing', async () => {
+      expect(forwardingVerdicts(await forward(helo('i-ba.cloudflare-email.net', '104.30.8.10')))).toEqual(failedCheck('hop'))
+    })
   })
 
   describe('fails closed', () => {

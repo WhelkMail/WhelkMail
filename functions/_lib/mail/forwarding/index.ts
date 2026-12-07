@@ -6,6 +6,7 @@ import { gmail } from './gmail'
 import { type AuthResults, type ReceivedHeader } from './headers'
 import { inRange } from './ip'
 import { failureReport } from './report'
+import { yahoo } from './yahoo'
 
 /**
  * Validating forwarding headers against the forwarder that wrote them.
@@ -39,6 +40,12 @@ export interface ReceivingHop {
   received: ReceivedHeader
   /** The receiving server's own `Authentication-Results`, if it wrote one. */
   authResults: AuthResults | null
+  /**
+   * False when the receiving server looks up no reverse DNS at all (Yahoo), so
+   * `received.host` is always null. A host of null otherwise means the lookup
+   * found nothing.
+   */
+  reverseDns?: boolean
 }
 
 export interface Receiver {
@@ -54,6 +61,13 @@ export interface Receiver {
    * check failed, never to trust anything.
    */
   recognises?(headers: Header[]): boolean
+  /**
+   * Headers this provider reads that lie outside the failure report's window
+   * (the hop down to the next `Received`), by index: such as its own results
+   * above the hop or at the end of the message. Only used for the report, so
+   * a failed check shows what it was given.
+   */
+  reported?(headers: Header[]): number[]
 }
 
 export interface ForwarderContext {
@@ -94,7 +108,7 @@ export interface Forwarder {
 }
 
 /** Receiving providers with known hop formats. Added one per provider. */
-export const RECEIVERS: Receiver[] = [gmail]
+export const RECEIVERS: Receiver[] = [gmail, yahoo]
 
 /** Forwarders with provider-specific checks. */
 export const FORWARDERS: Forwarder[] = [cloudflare]
@@ -141,9 +155,11 @@ export function forwardingVerdicts(
       continue
     }
     const failed: ForwarderFailed = 'failed' in result ? result : { failed: 'alias-domain' }
+    const reporter = hop ? receivers.find((receiver) => receiver.id === hop.receiver) : unusedReceiver
     const { detail, report } = failureReport({
       headers,
       hop,
+      extra: reporter?.reported?.(headers) ?? [],
       detail: failed.detail ?? null,
       keepIp: (ip) => forwarders.some((item) => item.ranges?.some((range) => inRange(ip, range))),
     })

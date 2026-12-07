@@ -19,8 +19,10 @@ import { inRange } from './ip'
  *
  * The envelope sender is on the zone: `cfbounces+…@<zone>`, or an SRS address
  * (`SRS0=…@<zone>`) for mail from elsewhere. Cloudflare Email Sending uses the
- * same IP range from `*.cloudflare-smtp.net`, so the range alone doesn't show a
- * forward.
+ * same IP range, so the range alone doesn't show a forward. Its mail has been
+ * seen from `*.cloudflare-smtp.net`, a name the postmaster page doesn't list,
+ * so what really separates the two is Email Routing's signature and its
+ * `Received` below the hop.
  *
  * The values below are what the checks depend on; update them here if
  * Cloudflare changes its servers, addresses or signing key.
@@ -85,10 +87,30 @@ function zoneOf(authResults: AuthResults): string | null {
 }
 
 /**
+ * The name the hop's server goes by: its reverse DNS, as the receiving server
+ * looked it up. A receiver that looks up none (Yahoo) records only the HELO
+ * name, which then stands in, but only from Cloudflare's range: a server
+ * there is Cloudflare's, and Cloudflare chooses the name it gives itself. A
+ * lookup that found nothing gives no name.
+ *
+ * Source: Cloudflare's postmaster page lists `cloudflare-email.net`, `.org`
+ * and `.com` as the HELO/EHLO names of its email servers, each with a
+ * matching PTR record, and `104.30.0.0/19` and `2405:8100:c000::/38` as their
+ * outbound range
+ * (https://developers.cloudflare.com/email-routing/postmaster/#outbound-hostnames).
+ * The IPv4 range is a dedicated ARIN allocation, `CLOUDFLAREEMAIL`.
+ */
+function hopName(hop: ReceivingHop): string | null {
+  const { host, helo, ip } = hop.received
+  return host ?? (hop.reverseDns === false && inCloudflareRange(ip) ? helo : null)
+}
+
+/**
  * Email Routing's record of the alias. Every check reads only what the
  * receiving server wrote, or the header directly below its hop:
  *
- * - the hop is from Cloudflare's range and its reverse DNS is Email Routing's;
+ * - the hop is from Cloudflare's range and its reverse DNS is Email Routing's
+ *   (see `hopName`);
  * - SPF passed, and the envelope sender's domain is the zone;
  * - Cloudflare's signatures as the zone and as Email Routing passed;
  * - the first `Received` below the hop is Email Routing's, and its `for`
@@ -98,9 +120,10 @@ function zoneOf(authResults: AuthResults): string | null {
  * `zone-signature`, `forwarder-signature`, `routing-received`, `alias`).
  */
 function validate({ headers, hop }: ForwarderContext & { hop: ReceivingHop }): ForwarderRecord | ForwarderFailed {
-  const { host, ip } = hop.received
-  if (!inCloudflareRange(ip) || !isRoutingHost(host)) {
-    return { failed: 'hop', detail: `${host ?? 'unknown'} [${ip ?? 'unknown'}]` }
+  const { ip } = hop.received
+  const name = hopName(hop)
+  if (!inCloudflareRange(ip) || !isRoutingHost(name)) {
+    return { failed: 'hop', detail: `${name ?? 'unknown'} [${ip ?? 'unknown'}]` }
   }
   if (!hop.authResults) {
     return { failed: 'verdict' }
