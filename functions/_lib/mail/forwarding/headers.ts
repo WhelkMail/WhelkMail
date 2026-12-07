@@ -314,3 +314,17 @@ export function mailFromDomain(value: string): string | null {
   // Checked before the trailing dot comes off, so one ending in two isn't taken.
   return HOSTNAME.test(domain) ? domain.replace(/\.$/, '') : null
 }
+
+/**
+ * The envelope sender's domain, from a receiving server's own verdict: the SPF
+ * result that names `smtp.mailfrom` (one for `smtp.helo` may come first), when
+ * it passed. Otherwise null, with what was found instead.
+ */
+export function spfEnvelope(authResults: AuthResults): { domain: string | null; detail?: string } {
+  const spf = authResults.results.find((result) => result.method === 'spf' && result.props['smtp.mailfrom'] !== undefined)
+  if (!spf) {
+    return { domain: null, detail: 'no spf result for smtp.mailfrom' }
+  }
+  const domain = spf.result === 'pass' ? mailFromDomain(spf.props['smtp.mailfrom']) : null
+  return domain ? { domain } : { domain: null, detail: `spf=${spf.result}` }
+}

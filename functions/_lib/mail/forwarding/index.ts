@@ -4,6 +4,7 @@ import { domainOf } from '../../../../shared/from-address'
 import { cloudflare } from './cloudflare'
 import { gmail } from './gmail'
 import { type AuthResults, type ReceivedHeader } from './headers'
+import { infomaniak } from './infomaniak'
 import { inRange } from './ip'
 import { failureReport } from './report'
 import { yahoo } from './yahoo'
@@ -40,6 +41,13 @@ export interface ReceivingHop {
   received: ReceivedHeader
   /** The receiving server's own `Authentication-Results`, if it wrote one. */
   authResults: AuthResults | null
+  /**
+   * Domain of the envelope sender, as the receiving server attests it: from its
+   * own passing SPF result for `smtp.mailfrom` (Gmail, Yahoo), or from the
+   * `Return-Path` it writes at delivery (Infomaniak). Null when it attests
+   * none, with `detail` saying what it found instead (such as `spf=fail`).
+   */
+  envelope: { domain: string | null; detail?: string }
   /**
    * False when the receiving server looks up no reverse DNS at all (Yahoo), so
    * `received.host` is always null. A host of null otherwise means the lookup
@@ -108,7 +116,7 @@ export interface Forwarder {
 }
 
 /** Receiving providers with known hop formats. Added one per provider. */
-export const RECEIVERS: Receiver[] = [gmail, yahoo]
+export const RECEIVERS: Receiver[] = [gmail, yahoo, infomaniak]
 
 /** Forwarders with provider-specific checks. */
 export const FORWARDERS: Forwarder[] = [cloudflare]
@@ -173,7 +181,11 @@ export function forwardingVerdicts(
   return verdicts
 }
 
-/** A record only counts when its alias is on the domain the hop is tied to. */
+/**
+ * A record only counts when its alias is on the domain the hop is tied to. A
+ * forwarder that takes the domain from the alias (Cloudflare) always passes;
+ * its own checks tie the domain to the hop.
+ */
 function isTied(record: ForwarderRecord): boolean {
   const domain = record.domain.trim().toLowerCase()
   return domain !== '' && domainOf(record.alias) === domain

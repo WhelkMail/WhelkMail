@@ -72,6 +72,18 @@ describe('Yahoo receiver', () => {
     expect(forwardingVerdicts(email)).toEqual([expect.objectContaining({ record: null, failure: expect.objectContaining({ check: 'spf' }) })])
   })
 
+  it('takes the envelope from its own SPF result for smtp.mailfrom', async () => {
+    const hop = findReceivingHop((await delivered()).headers)
+    expect(hop?.envelope).toEqual({ domain: 'mydomain.example' })
+    const helo = 'Authentication-Results: mta.yahoo.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.helo=ba-bjj.cloudflare-email.net; spf=fail smtp.mailfrom=mydomain.example'
+    expect(forwardingVerdicts(await delivered({ verdict: helo }))).toEqual(failedCheck('spf'))
+  })
+
+  it('fails an envelope on another domain than the alias', async () => {
+    const verdict = 'Authentication-Results: mta.yahoo.com; dkim=pass header.i=@mydomain.example header.s=cf2024-1; dkim=pass header.i=@cloudflare-email.net header.s=cf2024-1; spf=pass smtp.mailfrom=otherdomain.example'
+    expect(forwardingVerdicts(await delivered({ verdict }))).toEqual(failedCheck('envelope'))
+  })
+
   it('gives no verdict without Yahoo’s result', async () => {
     expect(forwardingVerdicts(await delivered({ verdict: null }))).toEqual(failedCheck('verdict'))
   })

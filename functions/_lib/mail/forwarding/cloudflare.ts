@@ -1,4 +1,4 @@
-import { type AuthResult, type AuthResults, dkimDomain, mailFromDomain, parseReceived } from './headers'
+import { type AuthResult, dkimDomain, mailFromDomain, parseReceived } from './headers'
 import type { Forwarder, ForwarderContext, ForwarderFailed, ForwarderRecord, ReceivingHop } from './index'
 import { inRange } from './ip'
 
@@ -79,13 +79,6 @@ function identify({ headers, hop }: ForwarderContext): { scope: string[] | null 
   return fromCloudflare || routingHop || zoneSigned ? { scope: null } : undefined
 }
 
-/** The zone the forward is tied to: the domain of the envelope sender, when SPF passed. */
-function zoneOf(authResults: AuthResults): string | null {
-  const spf = authResults.results.find((result) => result.method === 'spf')
-  const mailFrom = spf?.result === 'pass' ? spf.props['smtp.mailfrom'] : undefined
-  return mailFrom ? mailFromDomain(mailFrom) : null
-}
-
 /**
  * The name the hop's server goes by: its reverse DNS, as the receiving server
  * looked it up. A receiver that looks up none (Yahoo) records only the HELO
@@ -111,13 +104,20 @@ function hopName(hop: ReceivingHop): string | null {
  *
  * - the hop is from Cloudflare's range and its reverse DNS is Email Routing's
  *   (see `hopName`);
- * - SPF passed, and the envelope sender's domain is the zone;
- * - Cloudflare's signatures as the zone and as Email Routing passed;
  * - the first `Received` below the hop is Email Routing's, and its `for`
- *   address is the alias.
+ *   address is the alias, whose domain is the zone;
+ * - the envelope sender, as the receiving server attests it, is on the zone;
+ * - Cloudflare's signatures as the zone and as Email Routing passed.
  *
- * Otherwise returns the first check that failed (`hop`, `verdict`, `spf`,
- * `zone-signature`, `forwarder-signature`, `routing-received`, `alias`).
+ * Signatures can be replayed into another message, so they alone don't tie
+ * the alias to the hop. The envelope sender can't: it's what the server that
+ * connected used, and Email Routing puts it on the zone it routed for
+ * (`cfbounces+…@<zone>` or `SRS0=…@<zone>`). The hop name check comes on top,
+ * keeping out Email Sending, whose envelope is on its sender's domain.
+ *
+ * Otherwise returns the first check that failed (`hop`, `verdict`,
+ * `routing-received`, `alias`, `spf`, `envelope`, `zone-signature`,
+ * `forwarder-signature`).
  */
 function validate({ headers, hop }: ForwarderContext & { hop: ReceivingHop }): ForwarderRecord | ForwarderFailed {
   const { ip } = hop.received
@@ -125,16 +125,27 @@ function validate({ headers, hop }: ForwarderContext & { hop: ReceivingHop }): F
   if (!inCloudflareRange(ip) || !isRoutingHost(name)) {
     return { failed: 'hop', detail: `${name ?? 'unknown'} [${ip ?? 'unknown'}]` }
   }
-  if (!hop.authResults) {
+  const authResults = hop.authResults
+  if (!authResults) {
     return { failed: 'verdict' }
   }
-  const zone = zoneOf(hop.authResults)
-  if (!zone) {
-    const spf = hop.authResults.results.find((result) => result.method === 'spf')
-    return { failed: 'spf', detail: spf ? `spf=${spf.result}` : 'no spf result' }
+  const below = headers.slice(hop.index + 1).find((header) => header.key === 'received')
+  const routing = below ? parseReceived(below.value) : null
+  if (routing?.by !== ROUTING_BY) {
+    return { failed: 'routing-received', detail: routing ? `by ${routing.by ?? 'unknown'}` : 'none below the hop' }
+  }
+  const zone = routing.for?.includes('@') ? mailFromDomain(routing.for) : null
+  if (!routing.for || !zone) {
+    return { failed: 'alias' }
+  }
+  if (hop.envelope.domain === null) {
+    return { failed: 'spf', detail: hop.envelope.detail ?? null }
+  }
+  if (hop.envelope.domain !== zone) {
+    return { failed: 'envelope', detail: `envelope on ${hop.envelope.domain}, alias on ${zone}` }
   }
   const signedAs = (domains: string[]) =>
-    hop.authResults!.results.some((result) => {
+    authResults.results.some((result) => {
       const domain = dkimDomain(result)
       return cloudflareSigned(result) && domain !== null && domains.includes(domain)
     })
@@ -143,14 +154,6 @@ function validate({ headers, hop }: ForwarderContext & { hop: ReceivingHop }): F
   }
   if (!signedAs(ROUTING_DKIM_DOMAINS)) {
     return { failed: 'forwarder-signature' }
-  }
-  const below = headers.slice(hop.index + 1).find((header) => header.key === 'received')
-  const routing = below ? parseReceived(below.value) : null
-  if (routing?.by !== ROUTING_BY) {
-    return { failed: 'routing-received', detail: routing ? `by ${routing.by ?? 'unknown'}` : 'none below the hop' }
-  }
-  if (!routing.for) {
-    return { failed: 'alias' }
   }
   return { alias: routing.for, domain: zone }
 }

@@ -264,6 +264,7 @@ describe('forwardingVerdicts', () => {
     index: 0,
     received: parseReceived(headers[0].value),
     authResults: null,
+    envelope: { domain: null },
   }
   const receiver: Receiver = { id: 'test-receiver', findHop: () => hop }
   const blind: Receiver = { id: 'blind', findHop: () => null }
