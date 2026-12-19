@@ -5,8 +5,9 @@ import { fail, json } from '../../../_lib/http'
 import { labelsForMessageThread } from '../../../_lib/labels'
 import { isSchemaError } from '../../../_lib/schema'
 import { loadRaw } from '../../../_lib/mail/load'
-import { markMessageSeen } from '../../../_lib/mail/imap'
 import { parseImapMessageId, parseRelayMessageId } from '../../../_lib/mail/ids'
+import { indexMessageText } from '../../../_lib/mail/search-text'
+import { reapplyFilters } from '../../../_lib/sync'
 import {
   aliasAddresses,
   verifiedDomains,
@@ -137,7 +138,14 @@ async function relayDetail(env: Env, id: string): Promise<MessageDetail | null> 
     date: row.sent_at,
     unread: false,
     hasAttachments: attachments.length > 0,
-    status: row.status === 'failed' ? 'failed' : row.status === 'draft' ? 'draft' : 'sent',
+    status:
+      row.status === 'failed'
+        ? 'failed'
+        : row.status === 'unknown'
+          ? 'unknown'
+          : row.status === 'draft'
+            ? 'draft'
+            : 'sent',
     aliasAddresses: [],
     verifiedDomains: [],
     forwarding: [],
@@ -155,7 +163,7 @@ async function relayDetail(env: Env, id: string): Promise<MessageDetail | null> 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
   const id = context.params.id as string
   const startedAt = Date.now()
-  const loaded = await loadRaw(context.env, id, true)
+  const loaded = await loadRaw(context.env, id, false)
   if (!loaded) {
     const fallback = await relayDetail(context.env, id)
     if (fallback) {
@@ -176,14 +184,41 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     }
   }
   let threadKey: string | null = null
-  try {
-    const mirror = await context.env.DB.prepare('SELECT thread_key FROM imap_messages WHERE id = ?')
-      .bind(id)
-      .first<{ thread_key: string | null }>()
-    threadKey = mirror?.thread_key ?? null
-  } catch (error) {
-    if (!isSchemaError(error)) {
-      throw error
+  let mirrorUnread = false
+  let mirrorSnippet = ''
+  let mirrorSearchText = ''
+  let filterPending = false
+  if (parseImapMessageId(id)) {
+    try {
+      const mirror = await context.env.DB.prepare(
+        'SELECT thread_key, unread, snippet, search_text, filter_pending FROM imap_messages WHERE id = ?',
+      )
+        .bind(id)
+        .first<{
+          thread_key: string | null
+          unread: number
+          snippet: string
+          search_text: string
+          filter_pending: number
+        }>()
+      threadKey = mirror?.thread_key ?? null
+      mirrorUnread = Boolean(mirror?.unread)
+      mirrorSnippet = mirror?.snippet ?? ''
+      mirrorSearchText = mirror?.search_text ?? ''
+      filterPending = Boolean(mirror?.filter_pending)
+    } catch (error) {
+      if (!isSchemaError(error)) {
+        throw error
+      }
+    }
+    // Opening a message is also the first time many old bodies are seen: index
+    // the text here instead of waiting for the next snippet backfill, so local
+    // search finds it immediately. A pending filter is re-evaluated too.
+    if (text.trim() && (!mirrorSnippet || !mirrorSearchText)) {
+      await indexMessageText(context.env, id, text).catch(() => undefined)
+    }
+    if (filterPending) {
+      await reapplyFilters(context.env, loaded.account, [id]).catch(() => undefined)
     }
   }
 
@@ -200,7 +235,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     subject: email.subject ?? '',
     snippet: text.replace(/\s+/g, ' ').trim().slice(0, 160),
     date: dateOf(email),
-    unread: false,
+    unread: mirrorUnread,
     hasAttachments: attachments.length > 0,
     status: loaded.folder === 'draft' ? 'draft' : 'sent',
     aliasAddresses: aliasAddresses(email),
@@ -214,16 +249,6 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     attachments,
     size: loaded.bytes.byteLength,
     labelIds,
-  }
-  if (loaded.needsSeen) {
-    const imapId = parseImapMessageId(id)
-    if (imapId) {
-      context.waitUntil(
-        markMessageSeen(context.env, loaded.account, loaded.folder, imapId.uid).catch(
-          () => undefined,
-        ),
-      )
-    }
   }
   console.log(
     `[message] source=${loaded.source} load=${loadDoneAt - startedAt}ms parse=${Date.now() - loadDoneAt}ms size=${loaded.bytes.byteLength}`,

@@ -243,3 +243,31 @@ Paid plan when the file is large.
   says so, run `npm run db:migrate:workers:remote`, then `npm run deploy`.
 - **Pages:** pull, run `npm run db:migrate:remote`, deploy the Pages project.
 - **Docker:** pull, `docker compose up -d --build`. Migrations run on start.
+
+
+## Backups and diagnostics
+
+The configuration export in Settings → System only transfers settings, accounts,
+labels, filters and contacts. For a complete installation backup:
+
+- **Docker / Node**: `npm run backup` runs `VACUUM INTO` on the SQLite database
+  (default `data/backups/whelkmail-<timestamp>.sqlite`; pass a destination path
+  to choose another file).
+- **Cloudflare**: `node scripts/backup.mjs --cloudflare` wraps
+  `wrangler d1 export mail-client --remote --output=backup.sql`.
+
+Archived message bodies stored on R2, Drive or S3 are not part of the database
+backup and must be copied separately. The backup includes encrypted account
+credentials: keep it private and store `TOKEN_ENC_KEY` separately.
+
+Settings → System → Installation diagnostics shows sync errors per folder,
+queue state, storage counts, recent automation failures and retention statistics
+through `GET /api/diagnostics`.
+
+### Client IP behind a reverse proxy
+
+Docker deployments ignore `CF-Connecting-IP` for rate limiting and take the
+address from `X-Forwarded-For` at the position written by the trusted proxy
+count configured in `TRUSTED_PROXY_HOPS` (default `1`). Set it to `0` when no
+reverse proxy is in front, or to the exact number of proxies that append to the
+header, so a client-supplied header cannot bypass login throttling.

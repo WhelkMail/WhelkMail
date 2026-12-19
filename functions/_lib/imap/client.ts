@@ -45,6 +45,8 @@ export interface ImapHeader {
   size: number
   header: string
   hasAttachments: boolean
+  /** Set by the folder helpers once SELECT reported it. */
+  uidValidity?: number | null
 }
 
 interface ImapPart {
@@ -60,8 +62,12 @@ export class ImapError extends Error {}
 class ImapTimeoutError extends ImapError {}
 
 const COMMAND_TIMEOUT_MS = 20_000
-/** Largest IMAP literal this client buffers (a Worker has 128 MB of memory). */
-export const MAX_LITERAL_BYTES = 64 * 1024 * 1024
+/** Largest IMAP literal this client buffers (a Worker has 128 MB of memory; the MIME parser makes extra copies). */
+export const MAX_LITERAL_BYTES = 32 * 1024 * 1024
+/** Largest total literal payload accepted for a single command. */
+export const MAX_COMMAND_BYTES = 72 * 1024 * 1024
+/** Largest single response line; a longer unterminated line is a protocol error. */
+export const MAX_LINE_BYTES = 2 * 1024 * 1024
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -90,6 +96,20 @@ export type ImapSocketLike = MailSocketLike
 export type ImapConnector = (config: ImapConfig) => ImapSocketLike
 
 const defaultConnector: ImapConnector = (config) => mailSocketConnector()(config)
+
+function parseSearchParts(parts: ImapPart[]): number[] {
+  const line = parts.map((part) => part.line).find((item) => item.startsWith('* SEARCH'))
+  if (!line) {
+    return []
+  }
+  return line
+    .slice('* SEARCH'.length)
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(Number)
+    .filter((value) => Number.isFinite(value))
+}
 
 export class ImapConnection {
   private socket: ImapSocketLike
@@ -260,6 +280,11 @@ export class ImapConnection {
         this.take(2)
         return line
       }
+      if (this.buffered > MAX_LINE_BYTES) {
+        throw new ImapError(
+          `IMAP response line exceeds the ${MAX_LINE_BYTES} byte limit`,
+        )
+      }
       await this.fill()
     }
   }
@@ -299,6 +324,7 @@ export class ImapConnection {
     await this.writeLine(`${tag} ${command}`)
     const parts: ImapPart[] = []
     let status = ''
+    let literalBytes = 0
     while (true) {
       const line = await this.readLine()
       if (line.startsWith('+')) {
@@ -321,6 +347,12 @@ export class ImapConnection {
           // instead of exhausting it.
           throw new ImapError(
             `IMAP literal of ${size} bytes exceeds the ${MAX_LITERAL_BYTES} byte limit`,
+          )
+        }
+        literalBytes += size
+        if (literalBytes > MAX_COMMAND_BYTES) {
+          throw new ImapError(
+            `IMAP response of ${literalBytes} bytes exceeds the ${MAX_COMMAND_BYTES} byte limit`,
           )
         }
         const bytes = await this.readBytes(size)
@@ -405,33 +437,19 @@ export class ImapConnection {
 
   async searchUids(range: string): Promise<number[]> {
     const { parts } = await this.command(`UID SEARCH UID ${range}`)
-    const line = parts.map((part) => part.line).find((item) => item.startsWith('* SEARCH'))
-    if (!line) {
-      return []
-    }
-    return line
-      .slice('* SEARCH'.length)
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(Number)
-      .filter((value) => Number.isFinite(value))
+    return parseSearchParts(parts)
+  }
+
+  /** UIDs whose header `field` contains `value` (RFC 3501 HEADER search). */
+  async searchHeader(field: string, value: string): Promise<number[]> {
+    const { parts } = await this.command(`UID SEARCH HEADER ${field} ${quote(value)}`)
+    return parseSearchParts(parts)
   }
 
   /** UIDs currently flagged `\Deleted` in the selected mailbox. */
   async searchDeletedUids(): Promise<number[]> {
     const { parts } = await this.command('UID SEARCH DELETED')
-    const line = parts.map((part) => part.line).find((item) => item.startsWith('* SEARCH'))
-    if (!line) {
-      return []
-    }
-    return line
-      .slice('* SEARCH'.length)
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(Number)
-      .filter((value) => Number.isFinite(value))
+    return parseSearchParts(parts)
   }
 
   async searchRecentUids(limit: number, uidNext: number | null): Promise<number[]> {
@@ -637,6 +655,31 @@ export class ImapConnection {
     await this.command(`UID COPY ${uids.join(',')} ${quote(folder)}`)
   }
 
+  /**
+   * Move messages in one atomic step when the server advertises MOVE
+   * (RFC 6851), otherwise copy and delete. A single UID MOVE cannot leave a
+   * message copied twice if the connection drops between COPY and STORE.
+   */
+  async moveMany(uids: number[], folder: string): Promise<void> {
+    if (uids.length === 0) {
+      return
+    }
+    if (await this.supports('MOVE')) {
+      await this.command(`UID MOVE ${uids.join(',')} ${quote(folder)}`)
+      return
+    }
+    await this.copyMany(uids, folder)
+    await this.deleteMany(uids)
+  }
+
+  async supports(capability: string): Promise<boolean> {
+    try {
+      return (await this.loadCapabilities()).has(capability.toUpperCase())
+    } catch {
+      return false
+    }
+  }
+
   async create(folder: string): Promise<void> {
     await this.command(`CREATE ${quote(folder)}`)
   }
@@ -645,7 +688,7 @@ export class ImapConnection {
     folder: string,
     message: Uint8Array,
     flags = '(\\Seen)',
-  ): Promise<{ uid: number | null }> {
+  ): Promise<{ uid: number | null; uidValidity: number | null }> {
     try {
       return await withTimeout(
         this.executeAppend(folder, message, flags),
@@ -664,7 +707,7 @@ export class ImapConnection {
     folder: string,
     message: Uint8Array,
     flags: string,
-  ): Promise<{ uid: number | null }> {
+  ): Promise<{ uid: number | null; uidValidity: number | null }> {
     const tag = `A${++this.tagCounter}`
     await this.writeLine(`${tag} APPEND ${quote(folder)} ${flags} {${message.length}}`)
     const continuation = await this.readLine()
@@ -679,8 +722,10 @@ export class ImapConnection {
         if (!/^\S+ OK\b/i.test(line)) {
           throw new ImapError(line)
         }
-        const appendUid = line.match(/\[APPENDUID\s+\d+\s+(\d+)\]/i)
-        return { uid: appendUid ? Number(appendUid[1]) : null }
+        const appendUid = line.match(/\[APPENDUID\s+(\d+)\s+(\d+)\]/i)
+        return appendUid
+          ? { uid: Number(appendUid[2]), uidValidity: Number(appendUid[1]) }
+          : { uid: null, uidValidity: null }
       }
     }
   }

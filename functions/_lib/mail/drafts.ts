@@ -19,7 +19,15 @@ export async function deleteDraftById(
     if (!account || account.kind !== 'imap') {
       return
     }
-    await deleteDraft(env, account, imapId.uid)
+    let uidValidity = imapId.uidValidity ?? null
+    if (uidValidity === null) {
+      const mirror = await env.DB.prepare('SELECT uid_validity FROM imap_messages WHERE id = ?')
+        .bind(id)
+        .first<{ uid_validity: number | null }>()
+        .catch(() => null)
+      uidValidity = mirror?.uid_validity ?? null
+    }
+    await deleteDraft(env, account, imapId.uid, uidValidity)
     return
   }
 

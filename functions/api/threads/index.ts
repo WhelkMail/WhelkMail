@@ -171,12 +171,17 @@ async function accountThreads(
        ORDER BY last_at DESC, key DESC LIMIT ?`
   // The two scopes (mirrored mail, relay rows) are independent: one round trip
   // instead of two, which matters on a cold Worker with a remote D1.
+  // One extra conversation per source: the caller only returns a next cursor
+  // when it can tell there is something older than the page it is about to send.
+  // Fetching exactly `limit` made a mailbox of 50+ conversations end at 50 with
+  // `nextCursor: null`.
+  const fetchLimit = limit + 1
   const [imapRows, relayRows] = await Promise.all([
     env.DB.prepare(imapSql)
-      .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), limit)
+      .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), fetchLimit)
       .all<GroupRow>(),
     env.DB.prepare(relaySql)
-      .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), limit)
+      .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), fetchLimit)
       .all<GroupRow>(),
   ])
   groups.push(...imapRows.results, ...relayRows.results)
@@ -188,7 +193,10 @@ async function accountThreads(
   if (keys.length === 0) {
     return { groups: [], threads }
   }
-  const placeholders = keys.map(() => '?').join(', ')
+  // json_each keeps this to one bound parameter: two sources can contribute up
+  // to 2 * (limit + 1) keys, which would blow D1's 100 parameter limit if bound
+  // individually.
+  const keysJson = JSON.stringify(keys)
   const PER_THREAD = 40
   const imapKey = 'COALESCE(thread_key, stable_key)'
   const relayKey = "COALESCE(thread_key, 'r:' || id)"
@@ -198,35 +206,35 @@ async function accountThreads(
       `SELECT * FROM (
          SELECT *, ROW_NUMBER() OVER (PARTITION BY ${imapKey} ORDER BY sent_at DESC) AS rn
          FROM imap_messages
-         WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (${placeholders})${plainImapExclusion}
+         WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion}
        ) WHERE rn <= ? ORDER BY sent_at ASC`,
     )
-      .bind(account.id, ...keys, PER_THREAD)
+      .bind(account.id, keysJson, PER_THREAD)
       .all<ImapMessageRow & { rn: number }>(),
     env.DB.prepare(
       `SELECT * FROM (
          SELECT *, ROW_NUMBER() OVER (PARTITION BY ${relayKey} ORDER BY sent_at DESC) AS rn
          FROM messages
-         WHERE account_id = ? AND folder <> 'draft' AND ${relayKey} IN (${placeholders})
+         WHERE account_id = ? AND folder <> 'draft' AND ${relayKey} IN (SELECT value FROM json_each(?))
        ) WHERE rn <= ? ORDER BY sent_at ASC`,
     )
-      .bind(account.id, ...keys, PER_THREAD)
+      .bind(account.id, keysJson, PER_THREAD)
       .all<MessageRow & { rn: number }>(),
     env.DB.prepare(
       `SELECT ${imapKey} AS key, COUNT(*) AS total, COALESCE(SUM(unread), 0) AS unread
        FROM imap_messages
-       WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (${placeholders})${plainImapExclusion}
+       WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion}
        GROUP BY key`,
     )
-      .bind(account.id, ...keys)
+      .bind(account.id, keysJson)
       .all<{ key: string; total: number; unread: number }>(),
     env.DB.prepare(
       `SELECT ${relayKey} AS key, COUNT(*) AS total, 0 AS unread
        FROM messages
-       WHERE account_id = ? AND folder <> 'draft' AND ${relayKey} IN (${placeholders})
+       WHERE account_id = ? AND folder <> 'draft' AND ${relayKey} IN (SELECT value FROM json_each(?))
        GROUP BY key`,
     )
-      .bind(account.id, ...keys)
+      .bind(account.id, keysJson)
       .all<{ key: string; total: number; unread: number }>(),
   ])
 

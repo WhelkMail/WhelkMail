@@ -13,8 +13,8 @@ import { cleanupExpiredAuth } from '../../_lib/crypto'
 import { applyFilters } from '../../_lib/filters'
 import { fail, json } from '../../_lib/http'
 import { pushConfigured, sendWebPush, type PushSubscriptionRecord } from '../../_lib/push'
+import { cleanupExpiredSyncLocks } from '../../_lib/sync-locks'
 import {
-  cleanupExpiredSyncLocks,
   imapMessageSummary,
   markSyncError,
   runSyncChunk,
@@ -78,7 +78,11 @@ export async function runScheduledTasks(
     // Forwarding filters can be scoped to one account (or global); only an
     // applicable filter makes this account's inbox mandatory.
     const forwardingFilter = await env.DB.prepare(
-      "SELECT id FROM filters WHERE enabled = 1 AND forward_to_json <> '[]' AND (account_id = ? OR account_id = '') LIMIT 1",
+      `SELECT f.id FROM filters f
+       LEFT JOIN accounts a ON a.id = f.account_id
+       WHERE f.enabled = 1 AND f.forward_to_json <> '[]'
+         AND (f.account_id = ? OR f.account_id = '' OR a.kind = 'relay')
+       LIMIT 1`,
     )
       .bind(account.id)
       .first<{ id: string }>()
@@ -87,7 +91,9 @@ export async function runScheduledTasks(
     // Work that produces a notification, a forward or a provider cleanup must
     // run every minute; the plain automatic sync follows the account interval.
     const requiredFolders = new Set<Folder>()
-    if (notifyEnabled) {
+    // Without an active push subscription there is nothing to notify: a default
+    // `enabled` preference must not force the Inbox to sync every minute.
+    if (notify && notifyEnabled) {
       for (const folder of pushFolders) {
         requiredFolders.add(folder)
       }
@@ -106,18 +112,23 @@ export async function runScheduledTasks(
     if (folders.size === 0) {
       continue
     }
-    let autoDue = false
-    if (autoFolders.size > 0) {
-      const lastAuto = await env.DB.prepare(
-        'SELECT MAX(last_synced_at) AS last FROM imap_sync WHERE account_id = ?',
-      )
-        .bind(account.id)
-        .first<{ last: string | null }>()
-      autoDue = syncIntervalDue(lastAuto?.last, account.sync_interval_minutes)
-    }
+    // The interval is per folder: MAX(last_synced_at) across the account let a
+    // frequently synced Inbox keep Sent/Drafts/Spam permanently "fresh" so they
+    // never came due. A folder that was never synced counts as due.
+    const syncRows = await env.DB.prepare(
+      'SELECT folder, last_synced_at FROM imap_sync WHERE account_id = ?',
+    )
+      .bind(account.id)
+      .all<{ folder: string; last_synced_at: string | null }>()
+    const lastSyncByFolder = new Map(
+      syncRows.results.map((row) => [row.folder, row.last_synced_at]),
+    )
 
     for (const folder of folders) {
-      if (!requiredFolders.has(folder) && !autoDue) {
+      const due =
+        requiredFolders.has(folder) ||
+        syncIntervalDue(lastSyncByFolder.get(folder) ?? null, account.sync_interval_minutes)
+      if (!due) {
         continue
       }
       const visit = async (row: ImapMessageRow): Promise<void> => {
@@ -130,7 +141,7 @@ export async function runScheduledTasks(
         summary.labelIds = existingLabels.results.map((item) => item.label_id)
         // Filters run on every folder: the automatic account label is a filter
         // too, so sent, drafts and trash are labelled like the inbox.
-        const forwards = await applyFilters(env, account.id, [summary])
+        const forwards = await applyFilters(env, account.id, [summary], { markDeferred: true })
 
         // Labelling runs everywhere; the side effects that send externally go
         // through the durable queue so a failure is retried with backoff and a

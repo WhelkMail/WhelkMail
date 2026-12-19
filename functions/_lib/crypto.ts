@@ -1,4 +1,6 @@
 import type { Env } from './env'
+import { clientIp } from './rate-limit'
+import type { SessionInfo } from '../../shared/types'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -164,23 +166,32 @@ export async function cleanupExpiredAuth(env: Env): Promise<void> {
   }
 }
 
+async function passwordFingerprint(env: Env): Promise<string> {
+  return sign(env, `session-password:${env.APP_PASSWORD}`)
+}
+
 export async function createSession(env: Env, request?: Request): Promise<string> {
   const token = randomToken(32)
   const tokenHash = await sha256Hex(token)
   const now = Math.floor(Date.now() / 1000)
   const nowIso = new Date().toISOString()
-  const ip =
-    (
-      request?.headers.get('CF-Connecting-IP') ??
-      request?.headers.get('X-Forwarded-For')?.split(',')[0]
-    )
-      ?.trim()
-      .slice(0, 64) ?? null
+  const detected = request ? clientIp(request, env) : 'unknown'
+  const ip = detected === 'unknown' ? null : detected
   const userAgent = request?.headers.get('User-Agent')?.slice(0, 300) ?? null
+  const fingerprint = await passwordFingerprint(env)
   await env.DB.prepare(
-    'INSERT INTO sessions (id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO sessions (id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, password_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   )
-    .bind(crypto.randomUUID(), tokenHash, nowIso, now + SESSION_TTL_SECONDS, nowIso, ip, userAgent)
+    .bind(
+      crypto.randomUUID(),
+      tokenHash,
+      nowIso,
+      now + SESSION_TTL_SECONDS,
+      nowIso,
+      ip,
+      userAgent,
+      fingerprint,
+    )
     .run()
   await cleanupExpiredAuth(env)
   return token
@@ -192,15 +203,31 @@ export async function verifySession(env: Env, token: string | null): Promise<boo
   }
   const tokenHash = await sha256Hex(token)
   const row = await env.DB.prepare(
-    'SELECT id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?',
+    'SELECT id, expires_at, last_seen_at, password_fingerprint FROM sessions WHERE token_hash = ?',
   )
     .bind(tokenHash)
-    .first<{ id: string; expires_at: number; last_seen_at: string }>()
+    .first<{
+      id: string
+      expires_at: number
+      last_seen_at: string
+      password_fingerprint: string | null
+    }>()
   if (!row) {
     return false
   }
   const now = Math.floor(Date.now() / 1000)
   if (row.expires_at <= now) {
+    await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
+    return false
+  }
+  // APP_PASSWORD changed since this session was created: the old cookie must no
+  // longer be accepted. Legacy rows without a fingerprint adopt the current one.
+  const fingerprint = await passwordFingerprint(env)
+  if (row.password_fingerprint === null) {
+    await env.DB.prepare('UPDATE sessions SET password_fingerprint = ? WHERE id = ?')
+      .bind(fingerprint, row.id)
+      .run()
+  } else if (!safeEqual(row.password_fingerprint, fingerprint)) {
     await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
     return false
   }
@@ -231,6 +258,61 @@ export async function revokeSession(env: Env, token: string | null): Promise<voi
 /** Sign out every session, for a security-sensitive change (e.g. disabling 2FA). */
 export async function revokeAllSessions(env: Env): Promise<void> {
   await env.DB.prepare('DELETE FROM sessions').run()
+}
+
+/** Sign out every session except the one that owns `token`. */
+export async function revokeOtherSessions(env: Env, token: string | null): Promise<number> {
+  if (!token) {
+    await revokeAllSessions(env)
+    return 0
+  }
+  const tokenHash = await sha256Hex(token)
+  const result = await env.DB.prepare('DELETE FROM sessions WHERE token_hash <> ?')
+    .bind(tokenHash)
+    .run()
+  return changesOf(result)
+}
+
+/** Revoke one session by its id. Returns whether a row was removed. */
+export async function revokeSessionById(env: Env, id: string): Promise<boolean> {
+  const result = await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(id).run()
+  return changesOf(result) > 0
+}
+
+export async function sessionIdFromToken(env: Env, token: string | null): Promise<string | null> {
+  if (!token) {
+    return null
+  }
+  const row = await env.DB.prepare('SELECT id FROM sessions WHERE token_hash = ?')
+    .bind(await sha256Hex(token))
+    .first<{ id: string }>()
+  return row?.id ?? null
+}
+
+export async function listSessions(env: Env, currentToken: string | null): Promise<SessionInfo[]> {
+  const currentId = await sessionIdFromToken(env, currentToken)
+  const now = Math.floor(Date.now() / 1000)
+  const rows = await env.DB.prepare(
+    'SELECT id, created_at, expires_at, last_seen_at, ip, user_agent FROM sessions WHERE expires_at > ? ORDER BY last_seen_at DESC',
+  )
+    .bind(now)
+    .all<{
+    id: string
+    created_at: string
+    expires_at: number
+    last_seen_at: string
+    ip: string | null
+    user_agent: string | null
+  }>()
+  return rows.results.map((row) => ({
+    id: row.id,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    lastSeenAt: row.last_seen_at,
+    ip: row.ip,
+    userAgent: row.user_agent,
+    current: row.id === currentId,
+  }))
 }
 
 export async function verifyPassword(env: Env, password: string): Promise<boolean> {

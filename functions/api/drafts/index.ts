@@ -102,7 +102,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     let draftId: string
     try {
       const saved = await saveDraft(context.env, account, mime)
-      draftId = imapMessageId(account.id, 'draft', saved.uid)
+      draftId = imapMessageId(account.id, 'draft', saved.uid, saved.uidValidity)
       if (input.draftId) {
         await deleteDraftById(context.env, input.draftId, (promise) => context.waitUntil(promise)).catch(
           () => undefined,

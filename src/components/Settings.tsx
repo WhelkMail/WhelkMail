@@ -38,6 +38,7 @@ import {
   type RichTextEditorHandle,
 } from './RichTextEditor'
 import { DeletionPanel } from './DeletionPanel'
+import { DiagnosticsPanel } from './DiagnosticsPanel'
 import { FiltersSettings } from './FiltersSettings'
 import { PushSettings } from './PushSettings'
 import { ConfigTransfer } from './ConfigTransfer'
@@ -46,6 +47,7 @@ import { StorageCleanupPanel } from './StorageCleanupPanel'
 import { ThreadsPanel } from './ThreadsPanel'
 import { SyncPanel } from './SyncPanel'
 import { TwoFactorSettings } from './TwoFactorSettings'
+import { SessionsSettings } from './SessionsSettings'
 
 /** Retention choices offered in Settings; 0 (keep everything) is the default. */
 const RETENTION_OPTIONS = [30, 90, 180, 365, 730]
@@ -1578,7 +1580,12 @@ export function Settings({
 
         {tab === 'notifications' ? <PushSettings /> : null}
 
-        {tab === 'security' ? <TwoFactorSettings /> : null}
+        {tab === 'security' ? (
+          <>
+            <TwoFactorSettings />
+            <SessionsSettings />
+          </>
+        ) : null}
 
         {tab === 'system' ? (
           <>
@@ -1648,6 +1655,7 @@ export function Settings({
               </div>
             </div>
 
+            <DiagnosticsPanel />
             <ConfigTransfer />
             <StorageCleanupPanel />
             <ThreadsPanel />

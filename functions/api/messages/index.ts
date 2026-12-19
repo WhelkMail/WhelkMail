@@ -55,7 +55,7 @@ async function summariesFromHeaders(
     const email = await parseHeaders(header.header)
     const from: Mailbox = email.from ? toMailbox(email.from) : { name: null, email: '' }
     summaries.push({
-      id: imapMessageId(account.id, folder, header.uid),
+      id: imapMessageId(account.id, folder, header.uid, header.uidValidity ?? null),
       accountId: account.id,
       accountEmail: account.email,
       accountName: account.display_name,
@@ -204,13 +204,12 @@ async function loadMirrorByLabel(
   if (accounts.length === 0) {
     return []
   }
-  const placeholders = accounts.map(() => '?').join(', ')
   const rows = await env.DB.prepare(
-    `SELECT m.* FROM imap_messages m JOIN message_labels ml ON ml.message_id = m.id WHERE ml.label_id = ? AND m.account_id IN (${placeholders})${before ? ' AND (m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))' : ''} ORDER BY m.sent_at DESC, m.id DESC LIMIT ?`,
+    `SELECT m.* FROM imap_messages m JOIN message_labels ml ON ml.message_id = m.id WHERE ml.label_id = ? AND m.account_id IN (SELECT value FROM json_each(?))${before ? ' AND (m.sent_at < ? OR (m.sent_at = ? AND m.id < ?))' : ''} ORDER BY m.sent_at DESC, m.id DESC LIMIT ?`,
   )
     .bind(
       labelId,
-      ...accounts.map((account) => account.id),
+      JSON.stringify(accounts.map((account) => account.id)),
       ...(before ? [before.date, before.date, before.id] : []),
       limit,
     )

@@ -555,6 +555,101 @@ export interface LoginResult {
   challenge?: string
 }
 
+export interface ArchiveEntry {
+  id: string
+  accountId: string
+  accountEmail: string
+  originalMessageId: string
+  subject: string
+  fromEmail: string
+  sentAt: string | null
+  archivedAt: string
+  status: string
+  driver: string
+}
+
+export interface ArchiveListResult {
+  entries: ArchiveEntry[]
+  nextCursor: string | null
+}
+
+export interface SyncErrorEntry {
+  accountId: string
+  accountEmail: string
+  folder: string
+  error: string
+  lastSyncedAt: string | null
+}
+
+export interface AutomationTaskSummary {
+  status: string
+  count: number
+}
+
+export interface AutomationTaskError {
+  id: string
+  accountId: string
+  messageId: string
+  kind: string
+  status: string
+  attempts: number
+  lastError: string | null
+  updatedAt: string
+}
+
+export interface Diagnostics {
+  version: string
+  accounts: {
+    id: string
+    email: string
+    kind: string
+    connected: boolean
+    lastSyncedAt: string | null
+  }[]
+  syncErrors: SyncErrorEntry[]
+  sync: {
+    accountId: string
+    folder: string
+    status: string
+    total: number
+    synced: number
+    retentionPruned: number
+    lastSyncedAt: string | null
+  }[]
+  counts: {
+    imapMessages: number
+    relayMessages: number
+    archivedMessages: number
+    labels: number
+    filters: number
+    messageLabels: number
+    cleanupFailures: number
+    pendingAutomationTasks: number
+  }
+  automationTasks: AutomationTaskSummary[]
+  automationErrors: AutomationTaskError[]
+  retention: {
+    days: number
+    lastRunAt: string | null
+    lastDeleted: number
+    deletedTotal: number
+  }
+}
+
+export interface DiagnosticsResult {
+  diagnostics: Diagnostics
+}
+
+export interface SessionInfo {
+  id: string
+  createdAt: string
+  expiresAt: number
+  lastSeenAt: string
+  ip: string | null
+  userAgent: string | null
+  current: boolean
+}
+
 export interface TwoFactorStatus {
   enabled: boolean
   recoveryRemaining: number

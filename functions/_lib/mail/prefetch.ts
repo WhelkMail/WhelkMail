@@ -7,7 +7,7 @@ import {
 } from '../body-cache'
 import type { AccountRow } from '../db'
 import type { Env } from '../env'
-import { resolveFolderName, withImap } from './imap'
+import { resolveFolderName, selectVerified, withImap } from './imap'
 import { parseImapMessageId } from './ids'
 
 export async function prefetchMessageBodies(
@@ -17,7 +17,7 @@ export async function prefetchMessageBodies(
   ids: string[],
   limit = 3,
 ): Promise<void> {
-  const candidates: { id: string; uid: number }[] = []
+  const candidates: { id: string; uid: number; uidValidity: number | null }[] = []
   for (const id of ids) {
     if (candidates.length >= limit) {
       break
@@ -29,7 +29,7 @@ export async function prefetchMessageBodies(
     if (await getCachedBody(env, id)) {
       continue
     }
-    candidates.push({ id, uid: parsed.uid })
+    candidates.push({ id, uid: parsed.uid, uidValidity: parsed.uidValidity ?? null })
   }
   if (candidates.length === 0 || !bodyCacheAvailable()) {
     return
@@ -57,7 +57,7 @@ export async function prefetchMessageBodies(
   }
   await withImap(env, account, async (connection) => {
     const target = await resolveFolderName(env, connection, account, folder)
-    await connection.select(target)
+    await selectVerified(connection, target, toFetch[0]?.uidValidity ?? null)
     const bodies = await connection.fetchFullMany(toFetch.map((item) => item.uid))
     for (const item of toFetch) {
       const bytes = bodies.get(item.uid)

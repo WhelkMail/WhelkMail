@@ -18,6 +18,9 @@ data
 coverage/
 .vitest/
 *.tsbuildinfo
+test-results/
+playwright-report/
+blob-report/
 
 # Local environment and secrets.
 # Wrangler also reads environment-specific files such as .dev.vars.production,

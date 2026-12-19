@@ -7,7 +7,7 @@ import {
   type ImapCopyPointer,
 } from '../../../shared/relay-copy'
 import { deleteMessageAt, fetchMessageAt, saveDraft, appendToSent } from './imap'
-import { mirrorIdsFromPointers } from './ids'
+import { imapMessageId } from './ids'
 import { isSchemaError } from '../schema'
 import { storageForDriver } from '../storage'
 
@@ -46,7 +46,12 @@ export async function storeCopyInMailbox(
   kind: 'sent' | 'draft',
 ): Promise<string> {
   const appended = kind === 'sent' ? await appendToSent(env, target, mime) : await saveDraft(env, target, mime)
-  return encodeImapPointer({ accountId: target.id, folder: appended.folder, uid: appended.uid })
+  return encodeImapPointer({
+    accountId: target.id,
+    folder: appended.folder,
+    uid: appended.uid,
+    uidValidity: appended.uidValidity,
+  })
 }
 
 /**
@@ -75,7 +80,34 @@ async function relayMirrorIds(
     }
     return []
   }
-  return mirrorIdsFromPointers(rows.map((row) => row.storage_key), folder)
+  const ids: string[] = []
+  for (const row of rows) {
+    const pointer = parseImapPointer(row.storage_key)
+    if (!pointer) {
+      continue
+    }
+    if (pointer.uidValidity) {
+      ids.push(imapMessageId(pointer.accountId, folder, pointer.uid, pointer.uidValidity))
+      continue
+    }
+    // Legacy pointer without UIDVALIDITY: resolve the id of the mirrored row,
+    // which may already carry the four-part identity after the upgrade.
+    let mirrorId: string | null = null
+    try {
+      const mirror = await env.DB.prepare(
+        'SELECT id FROM imap_messages WHERE account_id = ? AND folder = ? AND uid = ?',
+      )
+        .bind(pointer.accountId, folder, pointer.uid)
+        .first<{ id: string }>()
+      mirrorId = mirror?.id ?? null
+    } catch (error) {
+      if (!isSchemaError(error)) {
+        throw error
+      }
+    }
+    ids.push(mirrorId ?? imapMessageId(pointer.accountId, folder, pointer.uid))
+  }
+  return ids
 }
 
 export async function relayDraftMirrorIds(env: Env, limit = 500): Promise<string[]> {
@@ -91,7 +123,7 @@ export async function loadCopyBytes(env: Env, pointer: ImapCopyPointer): Promise
   if (!account || account.kind !== 'imap') {
     return null
   }
-  return fetchMessageAt(env, account, pointer.folder, pointer.uid)
+  return fetchMessageAt(env, account, pointer.folder, pointer.uid, pointer.uidValidity ?? null)
 }
 
 /**
@@ -103,7 +135,7 @@ export async function deleteCopy(env: Env, pointer: ImapCopyPointer): Promise<vo
   if (!account || account.kind !== 'imap') {
     return
   }
-  await deleteMessageAt(env, account, pointer.folder, pointer.uid)
+  await deleteMessageAt(env, account, pointer.folder, pointer.uid, pointer.uidValidity ?? null)
 }
 
 /**

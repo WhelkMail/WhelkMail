@@ -82,7 +82,7 @@ export async function deleteArchivedMessage(
     return 'failed'
   }
   try {
-    await moveToTrash(env, account, parsed.folder, parsed.uid)
+    await moveToTrash(env, account, parsed.folder, parsed.uid, parsed.uidValidity ?? null)
     await logDeletion(env, account.id, message.id, 'done')
     return 'done'
   } catch (error) {

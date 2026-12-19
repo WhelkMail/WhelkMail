@@ -29,16 +29,19 @@ import type {
 import { useI18n } from './i18n'
 import { api, ApiError, type AccountError } from './lib/api'
 import { nextChainDelay, runSyncChain } from './lib/sync-chain'
+import { parseRoute, routeUrl, type MailRoute, type View } from './lib/app-route'
+
+type AuthState = 'loading' | 'needed' | 'ok'
 import { pickSyncRequests } from './lib/sync-queue'
 import { errorText } from './lib/errors'
 import { syncPushSubscription } from './lib/push'
 import { syncSignature } from './lib/sync-signature'
 import { failedForwards } from '../shared/forwarding'
 import { domainOf, pickDomainAlias, pickReplyAccount } from '../shared/from-address'
-import { folderPath } from '../shared/message-link'
 import { mergePage } from '../shared/paging'
 import { pickReplySender } from './lib/sender'
 import { displayAddress, isValidEmail, nameFromEmail } from './lib/utils'
+import { ArchivePanel } from './components/ArchivePanel'
 import { Compose } from './components/Compose'
 import { Contacts } from './components/Contacts'
 import { Login } from './components/Login'
@@ -49,126 +52,6 @@ import { Settings } from './components/Settings'
 import { Sidebar } from './components/Sidebar'
 import { Topbar } from './components/Topbar'
 import { UpdateNotice } from './components/UpdateNotice'
-
-type View = 'mail' | 'settings' | 'contacts'
-type AuthState = 'loading' | 'needed' | 'ok'
-
-interface MailRoute {
-  view: View
-  folder: Folder
-  labelId: string | null
-  messageId: string | null
-  accountId: string
-  settingsTab: SettingsTab
-}
-
-const SETTINGS_TABS: SettingsTab[] = [
-  'accounts',
-  'general',
-  'signatures',
-  'autoreply',
-  'filters',
-  'notifications',
-  'security',
-  'system',
-]
-
-function parseSettingsTab(value: string | undefined): SettingsTab {
-  return SETTINGS_TABS.find((tab) => tab === value) ?? 'accounts'
-}
-
-const PATH_FOLDERS: Record<string, Folder> = {
-  inbox: 'inbox',
-  sent: 'sent',
-  drafts: 'draft',
-  draft: 'draft',
-  spam: 'spam',
-}
-
-function parseRoute(): MailRoute {
-  const params = new URLSearchParams(window.location.search)
-  const accountId = params.get('account') ?? 'all'
-  // Older push notifications linked to `/?message=<id>`; keep them working.
-  const legacyMessageId = params.get('message')
-  const segments = window.location.pathname.split('/').filter(Boolean)
-  const head = segments[0] ?? ''
-  if (head === 'settings') {
-    return {
-      view: 'settings',
-      folder: 'inbox',
-      labelId: null,
-      messageId: null,
-      accountId,
-      settingsTab: parseSettingsTab(segments[1]),
-    }
-  }
-  if (head === 'contacts') {
-    return {
-      view: 'contacts',
-      folder: 'inbox',
-      labelId: null,
-      messageId: null,
-      accountId,
-      settingsTab: 'accounts',
-    }
-  }
-  if (head === 'label' && segments[1]) {
-    return {
-      view: 'mail',
-      folder: 'inbox',
-      labelId: decodeURIComponent(segments[1]),
-      messageId: segments[2]
-        ? decodeURIComponent(segments[2])
-        : (legacyMessageId ?? null),
-      accountId,
-      settingsTab: 'accounts',
-    }
-  }
-  if (head === 'folder' && segments[1]) {
-    return {
-      view: 'mail',
-      folder: decodeURIComponent(segments[1]),
-      labelId: null,
-      messageId: segments[2]
-        ? decodeURIComponent(segments[2])
-        : (legacyMessageId ?? null),
-      accountId,
-      settingsTab: 'accounts',
-    }
-  }
-  return {
-    view: 'mail',
-    folder: PATH_FOLDERS[head] ?? 'inbox',
-    labelId: null,
-    messageId: segments[1]
-      ? decodeURIComponent(segments[1])
-      : (legacyMessageId ?? null),
-    accountId,
-    settingsTab: 'accounts',
-  }
-}
-
-function routeUrl(route: MailRoute): string {
-  const params = new URLSearchParams()
-  if (route.accountId !== 'all') {
-    params.set('account', route.accountId)
-  }
-  const suffix = params.toString() ? `?${params.toString()}` : ''
-  if (route.view === 'settings') {
-    return `/settings/${route.settingsTab}${suffix}`
-  }
-  if (route.view === 'contacts') {
-    return `/contacts${suffix}`
-  }
-  if (route.labelId) {
-    const base = `/label/${encodeURIComponent(route.labelId)}`
-    return route.messageId
-      ? `${base}/${encodeURIComponent(route.messageId)}${suffix}`
-      : `${base}${suffix}`
-  }
-  const base = folderPath(route.folder)
-  return route.messageId ? `${base}/${encodeURIComponent(route.messageId)}${suffix}` : `${base}${suffix}`
-}
 
 export default function App() {
   const { t } = useI18n()
@@ -945,7 +828,31 @@ export default function App() {
         if (cancelled) {
           return
         }
-        setDetail(response.message)
+        // Opening a message marks it read with an explicit mutation: the GET no
+        // longer changes server state (it was a read that mutated the mirror and
+        // the provider, invisible to CSRF origin checks on safe methods).
+        if (
+          response.message.unread &&
+          response.message.id.startsWith('i_') &&
+          response.message.folder !== 'draft'
+        ) {
+          setDetail({ ...response.message, unread: false })
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === response.message.id ? { ...item, unread: false } : item,
+            ),
+          )
+          void api
+            .messageSeen({ ids: [response.message.id], seen: true })
+            .then((result) => {
+              if (!cancelled && result.errors.length === 0) {
+                setRefreshKey((key) => key + 1)
+              }
+            })
+            .catch(() => undefined)
+        } else {
+          setDetail(response.message)
+        }
         // The row in the list already knows the conversation; fall back to it when
         // an older cached detail response does not carry the key yet.
         const threadKey = response.message.threadKey ?? summaryThreadKey(selectedMessageId)
@@ -2073,6 +1980,7 @@ export default function App() {
         onDeleteLabel={(id) => void deleteLabel(id)}
         onSettings={() => setView('settings')}
         onContacts={() => setView('contacts')}
+        onArchive={() => setView('archive')}
         onAddAccount={() => {
           setOnboardingError(null)
           setAddingAccount(true)
@@ -2219,6 +2127,16 @@ export default function App() {
             onSignatureModeChange={(value) => void changeSignatureMode(value)}
             onSyncComplete={() => setRefreshKey((key) => key + 1)}
             onLogout={() => void logout()}
+          />
+        ) : view === 'archive' ? (
+          <ArchivePanel
+            onOpen={(id) => {
+              setView('mail')
+              setSelectedMessageId(id)
+              setDetail(null)
+              setThreadMessages([])
+              setSelectedIds([])
+            }}
           />
         ) : view === 'contacts' ? (
           <Contacts

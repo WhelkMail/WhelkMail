@@ -31,6 +31,9 @@ export type SmtpConnector = (config: SmtpConfig) => SmtpSocketLike
 export const DEFAULT_TIMEOUT_MS = 20_000
 /** QUIT is courtesy: never let it outlive the response we already sent. */
 const QUIT_TIMEOUT_MS = 5_000
+/** A single reply line and a whole reply are bounded against a hostile server. */
+export const MAX_REPLY_LINE_BYTES = 64 * 1024
+export const MAX_REPLY_BYTES = 1024 * 1024
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -180,6 +183,11 @@ export class SmtpConnection {
         this.buffer = this.buffer.subarray(index + 2)
         return line
       }
+      if (this.buffer.length > MAX_REPLY_LINE_BYTES) {
+        throw new SmtpError(
+          `SMTP reply line exceeds the ${MAX_REPLY_LINE_BYTES} byte limit`,
+        )
+      }
       await this.fill()
     }
   }
@@ -198,8 +206,13 @@ export class SmtpConnection {
   private async readResponseInner(): Promise<SmtpResponse> {
     const lines: string[] = []
     let code = 0
+    let totalBytes = 0
     while (true) {
       const line = await this.readLine()
+      totalBytes += line.length
+      if (totalBytes > MAX_REPLY_BYTES) {
+        throw new SmtpError(`SMTP reply exceeds the ${MAX_REPLY_BYTES} byte limit`)
+      }
       lines.push(line)
       const match = line.match(/^(\d{3})([ -])(.*)$/)
       if (!match) {

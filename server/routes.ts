@@ -2,6 +2,8 @@ import type { RouteModule } from './types'
 
 import * as health from '../functions/api/health'
 import * as update from '../functions/api/update'
+import * as archive from '../functions/api/archive/index'
+import * as archiveRestore from '../functions/api/archive/[id]/restore'
 import * as accounts from '../functions/api/accounts/index'
 import * as account from '../functions/api/accounts/[id]'
 import * as accountDeletions from '../functions/api/accounts/[id]/deletions'
@@ -10,6 +12,7 @@ import * as accountTest from '../functions/api/accounts/[id]/test'
 import * as twoFactor from '../functions/api/auth/2fa'
 import * as login from '../functions/api/auth/login'
 import * as logout from '../functions/api/auth/logout'
+import * as sessions from '../functions/api/auth/sessions'
 import * as totp from '../functions/api/auth/totp'
 import * as contacts from '../functions/api/contacts/index'
 import * as contactsImport from '../functions/api/contacts/import'
@@ -19,6 +22,7 @@ import * as configImport from '../functions/api/config/import'
 import * as cronNotifications from '../functions/api/cron/notifications'
 import * as drafts from '../functions/api/drafts/index'
 import * as draft from '../functions/api/drafts/[id]'
+import * as diagnostics from '../functions/api/diagnostics'
 import * as driveCallback from '../functions/api/drive/oauth/callback'
 import * as driveStart from '../functions/api/drive/oauth/start'
 import * as filters from '../functions/api/filters/index'
@@ -71,6 +75,9 @@ export const routes: RouteEntry[] = [
   route('/api/health', health),
   route('/api/update', update),
 
+  route('/api/archive', archive),
+  route('/api/archive/:id/restore', archiveRestore),
+
   route('/api/accounts', accounts),
   route('/api/accounts/:id', account),
   route('/api/accounts/:id/deletions', accountDeletions),
@@ -80,6 +87,7 @@ export const routes: RouteEntry[] = [
   route('/api/auth/2fa', twoFactor),
   route('/api/auth/login', login),
   route('/api/auth/logout', logout),
+  route('/api/auth/sessions', sessions),
   route('/api/auth/totp', totp),
 
   route('/api/contacts', contacts),
@@ -93,6 +101,8 @@ export const routes: RouteEntry[] = [
 
   route('/api/drafts', drafts),
   route('/api/drafts/:id', draft),
+
+  route('/api/diagnostics', diagnostics),
 
   route('/api/drive/oauth/callback', driveCallback),
   route('/api/drive/oauth/start', driveStart),

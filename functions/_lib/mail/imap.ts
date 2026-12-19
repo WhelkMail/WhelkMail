@@ -2,7 +2,13 @@ import type { Folder, FolderInfo } from '../../../shared/types'
 import { customFolderKey, customFolderName, SPECIAL_FOLDERS, type SpecialFolder } from '../../../shared/folders'
 import type { AccountRow } from '../db'
 import type { Env } from '../env'
-import { ImapConnection, type ImapConfig, type ImapHeader, type ImapSecurity } from '../imap/client'
+import {
+  ImapConnection,
+  ImapError,
+  type ImapConfig,
+  type ImapHeader,
+  type ImapSecurity,
+} from '../imap/client'
 import { getMailCredentials } from './credentials'
 
 function configOf(account: AccountRow): ImapConfig {
@@ -207,20 +213,113 @@ function folderCandidates(preferred: string, kind: 'sent' | 'draft'): string[] {
   return uniqueFolders(names)
 }
 
+interface AppendTarget {
+  folder: string
+  uid: number | null
+  uidValidity: number | null
+}
+
+interface AppendBaseline {
+  uidValidity: number | null
+  uidNext: number | null
+}
+
+function headerMessageId(message: Uint8Array): string | null {
+  const head = new TextDecoder().decode(
+    message.subarray(0, Math.min(message.byteLength, 64 * 1024)),
+  )
+  const separator = head.search(/\r?\n\r?\n/)
+  const headers = separator >= 0 ? head.slice(0, separator) : head
+  const unfolded = headers.replace(/\r?\n[ \t]+/g, ' ')
+  const match = unfolded.match(/^message-id:\s*(.+)$/im)
+  const value = match?.[1]?.trim()
+  if (!value) {
+    return null
+  }
+  return value.replace(/^<|>$/g, '')
+}
+
+async function readAppendBaseline(
+  connection: ImapConnection,
+  folder: string,
+): Promise<AppendBaseline | null> {
+  try {
+    const details = await connection.selectWithDetails(folder)
+    return { uidValidity: details.uidValidity, uidNext: details.uidNext }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Servers without UIDPLUS do not return APPENDUID. Never guess the UID from
+ * `uidNext - 1` or from the highest existing UID: another client appending to
+ * the same folder at the same time would make WhelkMail edit or delete the
+ * wrong message. Look instead for the unique identifier we just appended (its
+ * Message-ID, or a single new UID above the pre-append UIDNEXT) and refuse the
+ * operation when the answer is ambiguous.
+ */
+export async function resolveAppendedUid(
+  connection: ImapConnection,
+  folder: string,
+  message: Uint8Array,
+  baseline: AppendBaseline | null,
+): Promise<{ uid: number; uidValidity: number | null }> {
+  const details = await connection.selectWithDetails(folder)
+  const uidValidity = details.uidValidity ?? baseline?.uidValidity ?? null
+  const uidNext = baseline?.uidNext ?? null
+  const after = (uids: number[]): number[] =>
+    uidNext ? uids.filter((uid) => uid >= uidNext) : uids
+
+  const messageId = headerMessageId(message)
+  if (messageId) {
+    const matches = after(await connection.searchHeader('Message-ID', messageId))
+    if (matches.length === 1) {
+      return { uid: matches[0], uidValidity }
+    }
+    if (matches.length > 1) {
+      throw new ImapError(
+        'APPEND succeeded, but its UID could not be identified safely: multiple messages share the same Message-ID',
+      )
+    }
+  }
+  if (uidNext) {
+    const candidates = after(await connection.searchUids(`${uidNext}:*`))
+    if (candidates.length === 1) {
+      return { uid: candidates[0], uidValidity }
+    }
+  }
+  throw new ImapError(
+    'APPEND succeeded, but the server did not return APPENDUID and the new message could not be identified safely; refusing to use a guessed UID',
+  )
+}
+
 async function appendWithCreate(
   connection: ImapConnection,
   preferred: string,
   message: Uint8Array,
   flags: string,
   kind: 'sent' | 'draft',
-): Promise<{ uid: number | null; folder: string }> {
+): Promise<AppendTarget> {
   let lastError: unknown = null
   for (const folder of folderCandidates(preferred, kind)) {
     try {
+      const baseline = await readAppendBaseline(connection, folder)
       const result = await connection.append(folder, message, flags)
-      return { uid: result.uid, folder }
+      if (result.uid) {
+        const uidValidity =
+          result.uidValidity ??
+          baseline?.uidValidity ??
+          (await connection.selectWithDetails(folder)).uidValidity
+        return { folder, uid: result.uid, uidValidity }
+      }
+      const resolved = await resolveAppendedUid(connection, folder, message, baseline)
+      return { folder, uid: resolved.uid, uidValidity: resolved.uidValidity }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
+      if (error instanceof ImapError && /could not be identified|APPEND succeeded/i.test(detail)) {
+        throw error
+      }
       if (!MISSING_FOLDER.test(detail)) {
         throw error
       }
@@ -231,10 +330,22 @@ async function appendWithCreate(
         // It may already exist or the server may not allow CREATE; retry anyway.
       }
       try {
+        const baseline = await readAppendBaseline(connection, folder)
         const result = await connection.append(folder, message, flags)
-        return { uid: result.uid, folder }
+        if (result.uid) {
+          const uidValidity =
+            result.uidValidity ??
+            baseline?.uidValidity ??
+            (await connection.selectWithDetails(folder)).uidValidity
+          return { folder, uid: result.uid, uidValidity }
+        }
+        const resolved = await resolveAppendedUid(connection, folder, message, baseline)
+        return { folder, uid: resolved.uid, uidValidity: resolved.uidValidity }
       } catch (retryError) {
         const retryDetail = retryError instanceof Error ? retryError.message : String(retryError)
+        if (retryError instanceof ImapError && /could not be identified|APPEND succeeded/i.test(retryDetail)) {
+          throw retryError
+        }
         if (!MISSING_FOLDER.test(retryDetail)) {
           throw retryError
         }
@@ -255,6 +366,44 @@ async function appendWithCreate(
   throw new Error(
     available ? `${detail} | Available folders: ${available}` : detail,
   )
+}
+
+/**
+ * UIDVALIDITY validation after SELECT.
+ *
+ * A message reference (and a relay copy pointer) carries the UIDVALIDITY it
+ * was written under. When the provider recreated the folder and renumbered its
+ * UIDs, the same UID belongs to another message: the operation must stop and
+ * let the next sync rebuild the mirror instead of acting on the wrong mail.
+ */
+export class UidValidityChangedError extends Error {
+  readonly code = 'uidvalidity_changed'
+  readonly expected: number | null
+  readonly actual: number | null
+
+  constructor(folder: string, expected: number | null, actual: number | null) {
+    super(
+      `UIDVALIDITY of folder "${folder}" changed (expected ${expected ?? 'unknown'}, server reported ${actual ?? 'none'}); run a new sync before retrying`,
+    )
+    this.expected = expected
+    this.actual = actual
+  }
+}
+
+export async function selectVerified(
+  connection: ImapConnection,
+  folder: string,
+  expectedUidValidity?: number | null,
+): Promise<{ uidValidity: number | null; uidNext: number | null; exists: number | null }> {
+  const details = await connection.selectWithDetails(folder)
+  if (
+    expectedUidValidity !== null &&
+    expectedUidValidity !== undefined &&
+    details.uidValidity !== expectedUidValidity
+  ) {
+    throw new UidValidityChangedError(folder, expectedUidValidity, details.uidValidity)
+  }
+  return details
 }
 
 async function targetFolder(
@@ -381,7 +530,7 @@ async function selectForRead(
   connection: ImapConnection,
   folder: string,
   allowCreate: boolean,
-): Promise<{ uidNext: number | null; exists: number | null } | null> {
+): Promise<{ uidValidity: number | null; uidNext: number | null; exists: number | null } | null> {
   try {
     return await connection.selectWithDetails(folder)
   } catch (error) {
@@ -421,7 +570,8 @@ export async function listFolder(
     if (uids.length === 0 && (selected.exists ?? 1) > 0) {
       uids = (await connection.searchAll()).slice(-limit)
     }
-    return connection.fetchHeaders(uids)
+    const headers = await connection.fetchHeaders(uids)
+    return headers.map((header) => ({ ...header, uidValidity: selected.uidValidity }))
   })
 }
 
@@ -440,7 +590,8 @@ export async function listFolderByUids(
     if (!selected) {
       return []
     }
-    return connection.fetchHeaders(uids)
+    const headers = await connection.fetchHeaders(uids)
+    return headers.map((header) => ({ ...header, uidValidity: selected.uidValidity }))
   })
 }
 
@@ -450,10 +601,11 @@ export async function fetchMessage(
   folder: Folder,
   uid: number,
   markRead = false,
+  expectedUidValidity?: number | null,
 ): Promise<Uint8Array> {
   return withImap(env, account, async (connection) => {
     const target = await targetFolder(env, connection, account, folder)
-    await connection.select(target)
+    await selectVerified(connection, target, expectedUidValidity)
     return connection.fetchFull(uid, markRead && folder !== 'draft')
   })
 }
@@ -463,10 +615,11 @@ export async function markMessageSeen(
   account: AccountRow,
   folder: Folder,
   uid: number,
+  expectedUidValidity?: number | null,
 ): Promise<void> {
   await withImap(env, account, async (connection) => {
     const target = await targetFolder(env, connection, account, folder)
-    await connection.select(target)
+    await selectVerified(connection, target, expectedUidValidity)
     await connection.markSeen(uid)
   })
 }
@@ -477,13 +630,14 @@ export async function markMessagesSeen(
   folder: Folder,
   uids: number[],
   seen: boolean,
+  expectedUidValidity?: number | null,
 ): Promise<void> {
   if (uids.length === 0) {
     return
   }
   await withImap(env, account, async (connection) => {
     const target = await targetFolder(env, connection, account, folder)
-    await connection.select(target)
+    await selectVerified(connection, target, expectedUidValidity)
     await connection.setSeen(uids, seen)
   })
 }
@@ -505,12 +659,14 @@ export async function appendToSent(
   env: Env,
   account: AccountRow,
   message: Uint8Array,
-): Promise<{ folder: string; uid: number }> {
+): Promise<{ folder: string; uid: number; uidValidity: number | null }> {
   return withImap(env, account, async (connection) => {
     const folder = await resolveSentFolder(connection, account, env)
     const result = await appendWithCreate(connection, folder, message, '(\\Seen)', 'sent')
-    const uid = await appendedUid(connection, result.folder, result.uid)
-    return { folder: result.folder, uid }
+    if (!result.uid) {
+      throw new Error('Message not found after APPEND')
+    }
+    return { folder: result.folder, uid: result.uid, uidValidity: result.uidValidity }
   })
 }
 
@@ -518,36 +674,31 @@ export async function saveDraft(
   env: Env,
   account: AccountRow,
   message: Uint8Array,
-): Promise<{ folder: string; uid: number }> {
+): Promise<{ folder: string; uid: number; uidValidity: number | null }> {
   return withImap(env, account, async (connection) => {
     const folder = await resolveDraftsFolder(connection, account, env)
     const result = await appendWithCreate(connection, folder, message, '(\\Draft \\Seen)', 'draft')
-    const uid = await appendedUid(connection, result.folder, result.uid)
-    return { folder: result.folder, uid }
+    if (!result.uid) {
+      throw new Error('Message not found after APPEND')
+    }
+    return { folder: result.folder, uid: result.uid, uidValidity: result.uidValidity }
   })
 }
 
 /**
- * Servers without UIDPLUS do not return an APPENDUID: fall back to the folder
- * details or a search so the caller always gets the UID of the new message.
+ * Append a raw message to a mailbox folder, used to restore an archived message.
+ * No follow-up operation depends on the returned UID: if the server has no
+ * UIDPLUS we simply let the next sync discover the copy.
  */
-async function appendedUid(
-  connection: ImapConnection,
-  folder: string,
-  uid: number | null,
-): Promise<number> {
-  if (uid) {
-    return uid
-  }
-  const details = await connection.selectWithDetails(folder)
-  if (details.uidNext && details.uidNext > 1) {
-    return details.uidNext - 1
-  }
-  const uids = await connection.searchAll()
-  if (uids.length === 0) {
-    throw new Error('Message not found after APPEND')
-  }
-  return Math.max(...uids)
+export async function appendMessageToFolder(
+  env: Env,
+  account: AccountRow,
+  folderName: string,
+  message: Uint8Array,
+): Promise<void> {
+  await withImap(env, account, async (connection) => {
+    await connection.append(folderName, message, '(\\Seen)')
+  })
 }
 
 export async function fetchMessageAt(
@@ -555,9 +706,10 @@ export async function fetchMessageAt(
   account: AccountRow,
   folder: string,
   uid: number,
+  expectedUidValidity?: number | null,
 ): Promise<Uint8Array> {
   return withImap(env, account, async (connection) => {
-    await connection.select(folder)
+    await selectVerified(connection, folder, expectedUidValidity)
     return connection.fetchFull(uid, false)
   })
 }
@@ -567,9 +719,10 @@ export async function deleteMessageAt(
   account: AccountRow,
   folder: string,
   uid: number,
+  expectedUidValidity?: number | null,
 ): Promise<void> {
   await withImap(env, account, async (connection) => {
-    await connection.select(folder)
+    await selectVerified(connection, folder, expectedUidValidity)
     await connection.deleteMessage(uid)
   })
 }
@@ -578,10 +731,11 @@ export async function deleteDraft(
   env: Env,
   account: AccountRow,
   uid: number,
+  expectedUidValidity?: number | null,
 ): Promise<void> {
   await withImap(env, account, async (connection) => {
     const folder = await resolveDraftsFolder(connection, account, env)
-    await connection.select(folder)
+    await selectVerified(connection, folder, expectedUidValidity)
     await connection.deleteMessage(uid)
   })
 }
@@ -595,13 +749,14 @@ export async function moveMessages(
   folder: Folder,
   uids: number[],
   target: MoveTarget,
+  expectedUidValidity?: number | null,
 ): Promise<string> {
   if (uids.length === 0) {
     return ''
   }
   return withImap(env, account, async (connection) => {
     const source = await targetFolder(env, connection, account, folder)
-    await connection.select(source)
+    await selectVerified(connection, source, expectedUidValidity)
     const destination =
       target === 'inbox'
         ? 'INBOX'
@@ -614,7 +769,7 @@ export async function moveMessages(
       throw new Error('The destination folder is the same as the source folder')
     }
     try {
-      await connection.copyMany(uids, destination)
+      await connection.moveMany(uids, destination)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       if (!MISSING_FOLDER.test(detail)) {
@@ -625,9 +780,8 @@ export async function moveMessages(
       } catch {
         // It may already exist.
       }
-      await connection.copyMany(uids, destination)
+      await connection.moveMany(uids, destination)
     }
-    await connection.deleteMany(uids)
     return destination
   })
 }
@@ -637,6 +791,7 @@ export async function moveToTrash(
   account: AccountRow,
   folder: Folder,
   uid: number,
+  expectedUidValidity?: number | null,
 ): Promise<string> {
-  return moveMessages(env, account, folder, [uid], 'trash')
+  return moveMessages(env, account, folder, [uid], 'trash', expectedUidValidity)
 }

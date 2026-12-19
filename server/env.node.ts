@@ -124,6 +124,8 @@ export function loadNodeEnvironment(root = process.cwd()): NodeEnvironment {
 
   const env: Env = {
     DB: database as unknown as Env['DB'],
+    RUNTIME: 'node',
+    TRUSTED_PROXY_HOPS: value('TRUSTED_PROXY_HOPS') ?? '1',
     BUCKET: bucket as Env['BUCKET'],
     APP_PASSWORD: appPassword,
     TOKEN_ENC_KEY: tokenKey,

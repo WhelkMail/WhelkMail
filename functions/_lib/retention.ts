@@ -2,7 +2,8 @@ import type { Env } from './env'
 import { isSchemaError } from './schema'
 
 export const METADATA_RETENTION_KEY = 'metadata_retention_days'
-const RETENTION_BATCH = 500
+/** D1 allows at most 100 bound parameters per statement; stay comfortably below it. */
+const RETENTION_BATCH = 90
 const RETENTION_MAX_PER_RUN = 5000
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -61,15 +62,16 @@ export async function pruneMirroredMetadata(
       truncated = true
       break
     }
-    let rows: { id: string }[]
+    const batchLimit = Math.min(RETENTION_BATCH, RETENTION_MAX_PER_RUN - deleted)
+    let rows: { id: string; account_id?: string; folder?: string }[]
     try {
       const result = await env.DB.prepare(
-        `SELECT id FROM imap_messages
+        `SELECT id, account_id, folder FROM imap_messages
          WHERE folder <> 'draft' AND sent_at < ?
          ORDER BY sent_at ASC LIMIT ?`,
       )
-        .bind(cutoff, RETENTION_BATCH)
-        .all<{ id: string }>()
+        .bind(cutoff, batchLimit)
+        .all<{ id: string; account_id?: string; folder?: string }>()
       rows = result.results
     } catch (error) {
       if (isSchemaError(error)) {
@@ -82,15 +84,47 @@ export async function pruneMirroredMetadata(
     }
     const ids = rows.map((row) => row.id)
     const placeholders = ids.map(() => '?').join(', ')
-    const statements = [
+    const statements: D1PreparedStatement[] = [
       env.DB.prepare(`DELETE FROM message_labels WHERE message_id IN (${placeholders})`).bind(
         ...ids,
       ),
       env.DB.prepare(`DELETE FROM imap_messages WHERE id IN (${placeholders})`).bind(...ids),
     ]
+    // Remember how many rows of each folder were removed on purpose, so the
+    // sync does not mistake the gap for an interrupted backfill.
+    const removedByFolder = new Map<string, { accountId: string; folder: string; count: number }>()
+    for (const row of rows) {
+      if (!row.account_id || !row.folder) {
+        continue
+      }
+      const key = `${row.account_id}|${row.folder}`
+      const entry = removedByFolder.get(key) ?? {
+        accountId: row.account_id,
+        folder: row.folder,
+        count: 0,
+      }
+      entry.count += 1
+      removedByFolder.set(key, entry)
+    }
+    for (const entry of removedByFolder.values()) {
+      try {
+        statements.push(
+          env.DB.prepare(
+            `UPDATE imap_sync
+                SET retention_pruned = retention_pruned + ?,
+                    retention_cutoff = CASE
+                      WHEN retention_cutoff IS NULL OR retention_cutoff < ? THEN ?
+                      ELSE retention_cutoff END
+              WHERE account_id = ? AND folder = ?`,
+          ).bind(entry.count, cutoff, cutoff, entry.accountId, entry.folder),
+        )
+      } catch {
+        // Older schemas without the retention columns: the delete still runs.
+      }
+    }
     await env.DB.batch(statements)
     deleted += ids.length
-    if (rows.length < RETENTION_BATCH) {
+    if (rows.length < batchLimit) {
       break
     }
   }

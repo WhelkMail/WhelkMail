@@ -16,6 +16,8 @@ export interface SyncWindow {
 export interface SyncRowLike {
   backfill_done: number | boolean
   synced: number
+  /** Rows removed on purpose by metadata retention: not a missing backfill. */
+  retention_pruned?: number
 }
 
 /**
@@ -36,6 +38,7 @@ export function shouldResetOnUidValidity(
 export function shouldResumeBackfill(
   row: SyncRowLike | null | undefined,
   remoteExists: number | null | undefined,
+  excluded = 0,
 ): boolean {
   if (!row || !row.backfill_done) {
     return false
@@ -43,7 +46,11 @@ export function shouldResumeBackfill(
   if (remoteExists === null || remoteExists === undefined) {
     return false
   }
-  return row.synced < remoteExists
+  // Rows deliberately removed by metadata retention are still on the provider:
+  // counting them with the mirror stops a retention run from looking like an
+  // interrupted backfill and re-downloading the same metadata forever.
+  const ignored = Math.max(0, excluded) + Math.max(0, row.retention_pruned ?? 0)
+  return row.synced + ignored < remoteExists
 }
 
 /**

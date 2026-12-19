@@ -17,15 +17,17 @@ interface FakeDb {
   messages: MessageRow[]
   labels: string[]
   batches: number
+  maxParams: number
 }
 
 function fakeEnv(messages: MessageRow[], retention: string | null): { env: Env; db: FakeDb } {
-  const db: FakeDb = { retention, messages, labels: [], batches: 0 }
+  const db: FakeDb = { retention, messages, labels: [], batches: 0, maxParams: 0 }
   const prepare = (sql: string) => {
     let params: unknown[] = []
     const self = {
       bind(...args: unknown[]) {
         params = args
+        db.maxParams = Math.max(db.maxParams, args.length)
         return self
       },
       async first() {
@@ -131,7 +133,17 @@ describe('metadata retention', () => {
     expect(result.deleted).toBe(1200)
     expect(result.truncated).toBe(false)
     expect(db.messages).toHaveLength(0)
-    expect(db.batches).toBe(3)
+    expect(db.batches).toBe(14)
+  })
+
+  it('keeps each statement under D1\'s 100 bound parameter limit', async () => {
+    const rows = Array.from({ length: 500 }, (_, index) => message(`m${index}`, 'inbox', 200))
+    const { env, db } = fakeEnv(rows, '30')
+
+    const result = await pruneMirroredMetadata(env)
+
+    expect(result.deleted).toBe(500)
+    expect(db.maxParams).toBeLessThanOrEqual(100)
   })
 
   it('caps a single run so the cron stays inside its budget', async () => {

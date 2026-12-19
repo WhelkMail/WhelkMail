@@ -160,6 +160,8 @@ CREATE TABLE IF NOT EXISTS imap_sync (
   total INTEGER NOT NULL DEFAULT 0,
   synced INTEGER NOT NULL DEFAULT 0,
   last_synced_at TEXT,
+  retention_pruned INTEGER NOT NULL DEFAULT 0,
+  retention_cutoff TEXT,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (account_id, folder)
 );
@@ -190,6 +192,7 @@ CREATE TABLE IF NOT EXISTS imap_messages (
   archived INTEGER NOT NULL DEFAULT 0,
   archive_key TEXT,
   archive_driver TEXT,
+  filter_pending INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -296,7 +299,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL,
   last_seen_at TEXT NOT NULL,
   ip TEXT,
-  user_agent TEXT
+  user_agent TEXT,
+  password_fingerprint TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions (token_hash);

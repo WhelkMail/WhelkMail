@@ -1,4 +1,4 @@
-import { revokeAllSessions, verifyPassword } from '../../_lib/crypto'
+import { readCookie, revokeAllSessions, revokeOtherSessions, verifyPassword } from '../../_lib/crypto'
 import type { Env } from '../../_lib/env'
 import { fail, json, readJson } from '../../_lib/http'
 import {
@@ -68,6 +68,9 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     }
     const recoveryCodes = generateRecoveryCodes()
     await enableTwoFactor(context.env, secret, recoveryCodes)
+    // A password alone may have leaked: sessions opened before 2FA existed must
+    // not survive its activation. Keep only the session performing the setup.
+    await revokeOtherSessions(context.env, readCookie(context.request, 'mc_session'))
     return json({ recoveryCodes })
   }
 

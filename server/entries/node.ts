@@ -99,6 +99,9 @@ async function toWebRequest(
     if (value === undefined || HOP_BY_HOP.has(name.toLowerCase())) {
       continue
     }
+    if (name.toLowerCase() === 'x-whelkmail-peer') {
+      continue
+    }
     if (Array.isArray(value)) {
       for (const item of value) {
         headers.append(name, item)
@@ -106,6 +109,12 @@ async function toWebRequest(
     } else {
       headers.set(name, value)
     }
+  }
+  // Address of the actual TCP peer, written by this entrypoint only: a client
+  // cannot spoof it, and with TRUSTED_PROXY_HOPS=0 it is what rate limiting uses.
+  const peer = req.socket.remoteAddress
+  if (peer) {
+    headers.set('x-whelkmail-peer', peer)
   }
   const method = (req.method ?? 'GET').toUpperCase()
   if (method === 'GET' || method === 'HEAD') {

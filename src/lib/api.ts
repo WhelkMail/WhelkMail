@@ -3,11 +3,13 @@ import type {
   AccountCreateInput,
   AccountPatch,
   AppSettings,
+  ArchiveListResult,
   ConfigEnvelope,
   ConfigImportResult,
   Contact,
   ContactInput,
   DeletionLog,
+  DiagnosticsResult,
   DraftPayload,
   DraftSavePayload,
   FilterInput,
@@ -26,6 +28,7 @@ import type {
   PushPrefs,
   PushSubscriptionInput,
   RetentionSummary,
+  SessionInfo,
   SearchScope,
   StorageCleanupEntry,
   ThreadListResult,
@@ -119,8 +122,23 @@ export const api = {
   logout(): Promise<{ ok: boolean }> {
     return request('/api/auth/logout', { method: 'POST' })
   },
+  sessions(): Promise<{ sessions: SessionInfo[] }> {
+    return request('/api/auth/sessions')
+  },
+  revokeSession(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/auth/sessions?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+  revokeOtherSessions(): Promise<{ ok: boolean }> {
+    return request('/api/auth/sessions?others=1', { method: 'DELETE' })
+  },
+  revokeAllSessions(): Promise<{ ok: boolean }> {
+    return request('/api/auth/sessions?all=1', { method: 'DELETE' })
+  },
   health(): Promise<HealthStatus> {
     return request('/api/health')
+  },
+  diagnostics(): Promise<DiagnosticsResult> {
+    return request('/api/diagnostics')
   },
   updateStatus(refresh = false): Promise<UpdateStatus> {
     return request(refresh ? '/api/update?refresh=1' : '/api/update')
@@ -430,6 +448,20 @@ export const api = {
   },
   deleteDraft(id: string): Promise<{ ok: boolean }> {
     return request(`/api/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+  archive(options: { accountId?: string; before?: string | null } = {}): Promise<ArchiveListResult> {
+    const params = new URLSearchParams()
+    if (options.accountId && options.accountId !== 'all') {
+      params.set('accountId', options.accountId)
+    }
+    if (options.before) {
+      params.set('before', options.before)
+    }
+    const query = params.toString()
+    return request(`/api/archive${query ? `?${query}` : ''}`)
+  },
+  restoreArchive(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/archive/${encodeURIComponent(id)}/restore`, { method: 'POST' })
   },
   rawUrl(id: string): string {
     return `/api/messages/${encodeURIComponent(id)}/raw`

@@ -20,7 +20,7 @@ interface LoginBody {
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
   const body = await readJson<LoginBody>(context.request)
-  const ip = clientIp(context.request)
+  const ip = clientIp(context.request, context.env)
   const rate = await checkLoginRate(context.env, ip)
   if (!rate.allowed) {
     return fail(

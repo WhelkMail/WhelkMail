@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import {
+  Archive,
   Cloud,
   FileText,
   Folder as FolderIcon,
@@ -22,7 +23,7 @@ import { WhelkLogo } from './WhelkLogo'
 
 interface SidebarProps {
   account: Account | null
-  view: 'mail' | 'settings' | 'contacts'
+  view: 'mail' | 'settings' | 'contacts' | 'archive'
   folder: Folder
   labels: Label[]
   selectedLabelId: string | null
@@ -38,6 +39,7 @@ interface SidebarProps {
   onDeleteLabel: (id: string) => void
   onSettings: () => void
   onContacts: () => void
+  onArchive: () => void
   onAddAccount: () => void
   onClose: () => void
 }
@@ -60,6 +62,7 @@ export function Sidebar({
   onDeleteLabel,
   onSettings,
   onContacts,
+  onArchive,
   onAddAccount,
   onClose,
 }: SidebarProps) {
@@ -268,6 +271,22 @@ export function Sidebar({
           >
             <Users size={18} />
             {t('sidebar.contacts')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onArchive()
+              onClose()
+            }}
+            className={cn(
+              'flex items-center gap-3 rounded-full px-4 py-2 text-sm',
+              view === 'archive'
+                ? 'bg-brand-soft font-medium text-brand-strong'
+                : 'text-slate-700 hover:bg-slate-200/60',
+            )}
+          >
+            <Archive size={18} />
+            {t('sidebar.archive')}
           </button>
           <button
             type="button"

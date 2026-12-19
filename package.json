@@ -1,6 +1,6 @@
 {
   "name": "whelkmail",
-  "description": "WhelkMail — Gmail-style webmail client for IMAP/SMTP mailboxes, deployable on Cloudflare Workers, Pages or Docker",
+  "description": "WhelkMail \u2014 Gmail-style webmail client for IMAP/SMTP mailboxes, deployable on Cloudflare Workers, Pages or Docker",
   "author": "mlzog",
   "license": "MIT",
   "private": true,
@@ -46,11 +46,15 @@
     "cron:deploy": "node scripts/ensure-worker-config.mjs && wrangler deploy -c worker/wrangler.toml",
     "vapid": "node scripts/generate-vapid.mjs",
     "icons": "node scripts/generate-icons.mjs",
-    "publish:public": "sh scripts/publish-public.sh"
+    "publish:public": "sh scripts/publish-public.sh",
+    "backup": "node scripts/backup.mjs",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.4",
     "clsx": "^2.1.1",
+    "dompurify": "^3.5.1",
     "lucide-react": "^1.68.0",
     "postal-mime": "^4.2.0",
     "react": "^19.3.1",
@@ -61,6 +65,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261104.1",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

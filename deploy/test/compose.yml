@@ -1,0 +1,23 @@
+# Local integration test environment: a real IMAP/SMTP server for the optional
+# integration suite (tests/integration/*.test.ts).
+#
+#   docker compose -f deploy/test/compose.yml up -d
+#   IMAP_TEST_HOST=127.0.0.1 IMAP_TEST_PORT=3993 IMAP_TEST_TLS=tls \
+#   IMAP_TEST_USER=test@example.com IMAP_TEST_PASSWORD=test \
+#   NODE_TLS_REJECT_UNAUTHORIZED=0 npm run test:integration
+#
+# GreenMail is used instead of a full Dovecot configuration: it speaks IMAP and
+# SMTP with TLS and creates test users on the fly. The self-signed certificate
+# requires NODE_TLS_REJECT_UNAUTHORIZED=0 for the Node test client only.
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.0
+    environment:
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.smtps
+        -Dgreenmail.setup.test.imaps
+        -Dgreenmail.users=test:test@example.com:test
+        -Dgreenmail.verbose
+    ports:
+      - "127.0.0.1:3993:3993"
+      - "127.0.0.1:3465:3465"

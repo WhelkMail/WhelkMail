@@ -19,6 +19,7 @@ const actionSchema = z.object({
 interface ImapGroup {
   accountId: string
   folder: Folder
+  uidValidity: number | null
   ids: string[]
   uids: number[]
 }
@@ -81,7 +82,7 @@ async function deleteRelayMessages(
     const pointer = parseImapPointer(row.storage_key)
     if (pointer && copyCleared && (row.folder === 'sent' || row.folder === 'draft')) {
       await removeMirrorRows(env, [
-        imapMessageId(pointer.accountId, row.folder, pointer.uid),
+        imapMessageId(pointer.accountId, row.folder, pointer.uid, pointer.uidValidity ?? null),
       ])
       const target = await getAccountRow(env, pointer.accountId)
       if (target) {
@@ -134,8 +135,10 @@ async function moveRelayMessages(
       continue
     }
     try {
-      await moveMessages(env, account, 'sent', [pointer.uid], target)
-      await removeMirrorRows(env, [imapMessageId(pointer.accountId, 'sent', pointer.uid)])
+      await moveMessages(env, account, 'sent', [pointer.uid], target, pointer.uidValidity ?? null)
+      await removeMirrorRows(env, [
+        imapMessageId(pointer.accountId, 'sent', pointer.uid, pointer.uidValidity ?? null),
+      ])
       await env.DB.batch([
         env.DB.prepare('DELETE FROM message_labels WHERE message_id = ?').bind(id),
         env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(rawId),
@@ -187,10 +190,12 @@ async function runActions(context: Parameters<PagesFunction<Env>>[0]): Promise<R
   for (const id of [...new Set(ids)]) {
     const imap = parseImapMessageId(id)
     if (imap) {
-      const key = `${imap.accountId}|${imap.folder}`
+      const uidValidity = imap.uidValidity ?? null
+      const key = `${imap.accountId}|${imap.folder}|${uidValidity ?? ''}`
       const group = groups.get(key) ?? {
         accountId: imap.accountId,
         folder: imap.folder,
+        uidValidity,
         ids: [],
         uids: [],
       }
@@ -231,7 +236,14 @@ async function runActions(context: Parameters<PagesFunction<Env>>[0]): Promise<R
       continue
     }
     try {
-      await moveMessages(context.env, account, group.folder, group.uids, target)
+      await moveMessages(
+        context.env,
+        account,
+        group.folder,
+        group.uids,
+        target,
+        group.uidValidity,
+      )
       if (target === 'trash') {
         await removeMirrorRows(context.env, group.ids)
       }

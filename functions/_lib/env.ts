@@ -1,5 +1,13 @@
 export interface Env {
   DB: D1Database
+  /** Set by the Node entrypoint; Workers/Pages leave it unset (Cloudflare). */
+  RUNTIME?: 'cloudflare' | 'node'
+  /**
+   * Node/Docker only: number of trusted reverse-proxy hops that append to
+   * X-Forwarded-For (default 1). Use 0 when the app is exposed directly and the
+   * peer address recorded by the Node entrypoint is authoritative.
+   */
+  TRUSTED_PROXY_HOPS?: string
   BUCKET?: R2Bucket
   APP_PASSWORD: string
   TOKEN_ENC_KEY: string

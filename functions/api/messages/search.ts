@@ -16,9 +16,8 @@ import { isSchemaError } from '../../_lib/schema'
 import { imapMessageSummary, type ImapMessageRow } from '../../_lib/sync'
 import {
   clampPageSize,
-  compareByDateDesc,
   decodePageCursor,
-  pageOf,
+  encodePageCursor,
   type PageCursor,
 } from '../../../shared/paging'
 
@@ -30,14 +29,6 @@ function likeNeedle(query: string): string {
 
 function parseFolder(value: string | null): Folder | null {
   return isFolderKey(value) ? value : null
-}
-
-function pageClause(before: PageCursor | null): string {
-  return before ? ' AND (sent_at < ? OR (sent_at = ? AND id < ?))' : ''
-}
-
-function pageParams(before: PageCursor | null): (string | number)[] {
-  return before ? [before.date, before.date, before.id] : []
 }
 
 async function searchLabels(env: Env, messages: MessageSummary[]): Promise<void> {
@@ -71,6 +62,88 @@ async function searchLabels(env: Env, messages: MessageSummary[]): Promise<void>
   }
 }
 
+interface GroupedHit {
+  summary: MessageSummary
+  date: string
+  /** `${accountId}|${threadKey}`: the keyset used by the grouped queries. */
+  key: string
+  count: number
+  unreadCount: number
+}
+
+interface GroupedRow {
+  tkey: string
+  thread_count: number
+  thread_unread: number
+  thread_last_at: string
+}
+
+/**
+ * Matching messages collapse into conversations *inside SQL*, before LIMIT.
+ *
+ * Grouping the JS result of a `LIMIT` query dropped whole conversations when
+ * one thread had more matching messages than the page size: three hits of the
+ * same thread filled the page, the next thread fell off, and the cursor was
+ * null. The window functions aggregate the whole match set, keep the newest
+ * matching message of each conversation as its row, and paginate on the
+ * conversation's last date plus an account-scoped key.
+ */
+function groupedImapSql(input: {
+  withSearchText: boolean
+  folder: Folder | null
+  before: PageCursor | null
+  exclusion: string
+}): string {
+  const matchFields = input.withSearchText
+    ? "lower(m.subject) LIKE ? OR lower(m.snippet) LIKE ? OR lower(m.search_text) LIKE ? OR lower(m.from_email) LIKE ? OR lower(ifnull(m.from_name, '')) LIKE ? OR lower(m.to_json) LIKE ? OR lower(m.cc_json) LIKE ?"
+    : "lower(m.subject) LIKE ? OR lower(m.snippet) LIKE ? OR lower(m.from_email) LIKE ? OR lower(ifnull(m.from_name, '')) LIKE ? OR lower(m.to_json) LIKE ? OR lower(m.cc_json) LIKE ?"
+  const key = 'COALESCE(m.thread_key, m.id)'
+  return `WITH matched AS (
+    SELECT m.*,
+      ${key} AS tkey,
+      ROW_NUMBER() OVER (PARTITION BY m.account_id, ${key} ORDER BY m.sent_at DESC, m.id DESC) AS rn,
+      COUNT(*) OVER (PARTITION BY m.account_id, ${key}) AS thread_count,
+      COALESCE(SUM(CASE WHEN m.unread = 1 THEN 1 ELSE 0 END) OVER (PARTITION BY m.account_id, ${key}), 0) AS thread_unread,
+      MAX(m.sent_at) OVER (PARTITION BY m.account_id, ${key}) AS thread_last_at
+    FROM imap_messages m
+    WHERE (${matchFields}) AND m.account_id IN (SELECT value FROM json_each(?))${
+      input.folder ? ' AND m.folder = ?' : ''
+    }${input.exclusion}
+  )
+  SELECT * FROM matched WHERE rn = 1${
+    input.before
+      ? " AND (thread_last_at < ? OR (thread_last_at = ? AND (account_id || '|' || tkey) < ?))"
+      : ''
+  }
+  ORDER BY thread_last_at DESC, (account_id || '|' || tkey) DESC LIMIT ?`
+}
+
+function groupedRelaySql(input: {
+  folder: Folder | null
+  before: PageCursor | null
+}): string {
+  const key = "COALESCE(m.thread_key, 'r_' || m.id)"
+  return `WITH matched AS (
+    SELECT m.*,
+      ${key} AS tkey,
+      ROW_NUMBER() OVER (PARTITION BY m.account_id, ${key} ORDER BY m.sent_at DESC, m.id DESC) AS rn,
+      COUNT(*) OVER (PARTITION BY m.account_id, ${key}) AS thread_count,
+      0 AS thread_unread,
+      MAX(m.sent_at) OVER (PARTITION BY m.account_id, ${key}) AS thread_last_at
+    FROM messages m
+    WHERE (lower(m.subject) LIKE ? OR lower(m.snippet) LIKE ? OR lower(m.body_text) LIKE ? OR lower(m.from_email) LIKE ? OR lower(ifnull(m.from_name, '')) LIKE ? OR lower(m.to_json) LIKE ? OR lower(m.cc_json) LIKE ?)
+      AND m.account_id IN (SELECT value FROM json_each(?))${
+        input.folder ? ' AND m.folder = ?' : ''
+      }
+  )
+  SELECT * FROM matched WHERE rn = 1${
+    input.before
+      ? " AND (thread_last_at < ? OR (thread_last_at = ? AND (account_id || '|' || tkey) < ?))"
+      : ''
+  }
+  ORDER BY thread_last_at DESC, (account_id || '|' || tkey) DESC LIMIT ?`
+}
+
 export const onRequestGet: PagesFunction<Env> = async (context) => {
   const url = new URL(context.request.url)
   const query = (url.searchParams.get('q') ?? '').trim()
@@ -99,8 +172,9 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   }
   const byId = new Map(accounts.map((account) => [account.id, account]))
   const accountIds = accounts.map((account) => account.id)
+  const accountIdsJson = JSON.stringify(accountIds)
   const needle = likeNeedle(query)
-  const messages: MessageSummary[] = []
+  const hits = new Map<string, GroupedHit>()
   // A relay copy also exists as a mirrored message of the mailbox that stores it;
   // list it once, under the relay account that owns it.
   const includeDraftCopies = folder === null || folder === 'draft'
@@ -109,67 +183,88 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     ...(includeSentCopies ? await relaySentMirrorIds(context.env) : []),
     ...(includeDraftCopies ? await relayDraftMirrorIds(context.env) : []),
   ]
-  const exclusion = idExclusionClause('id', hiddenMirrorIds)
+  const exclusion = idExclusionClause('m.id', hiddenMirrorIds)
+  const fetchLimit = limit + 1
+
+  const addHit = (account: AccountRow, row: GroupedRow & { id?: string; thread_key?: string | null }, summary: MessageSummary): void => {
+    const tkey = String(row.tkey ?? row.thread_key ?? summary.id)
+    const key = `${account.id}|${tkey}`
+    summary.threadKey = tkey
+    const count = Number(row.thread_count ?? 1)
+    const unreadCount = Number(row.thread_unread ?? 0)
+    summary.threadCount = count
+    summary.threadUnread = unreadCount
+    const date = row.thread_last_at ?? summary.date
+    const existing = hits.get(key)
+    if (!existing) {
+      hits.set(key, { summary, date, key, count, unreadCount })
+      return
+    }
+    existing.count += count
+    existing.unreadCount += unreadCount
+    existing.summary.threadCount = existing.count
+    existing.summary.threadUnread = existing.unreadCount
+    if ((Date.parse(date) || 0) > (Date.parse(existing.date) || 0)) {
+      existing.summary = summary
+      existing.date = date
+    }
+  }
 
   if (accountIds.length > 0) {
-    const placeholders = accountIds.map(() => '?').join(', ')
-    const folderClause = folder ? ' AND folder = ?' : ''
-    const imapParams: (string | number)[] = [...Array(7).fill(needle), ...accountIds]
-    if (folder) {
-      imapParams.push(folder)
-    }
-    imapParams.push(...pageParams(before), limit)
-    try {
+    const imapCursorParams = before ? [before.date, before.date, before.id] : []
+    const runImap = async (withSearchText: boolean): Promise<void> => {
+      const fields = withSearchText ? 7 : 6
+      const params: (string | number)[] = [
+        ...Array<string>(fields).fill(needle),
+        accountIdsJson,
+        ...(folder ? [folder] : []),
+        ...imapCursorParams,
+        fetchLimit,
+      ]
       const rows = await context.env.DB.prepare(
-        `SELECT * FROM imap_messages WHERE (lower(subject) LIKE ? OR lower(snippet) LIKE ? OR lower(search_text) LIKE ? OR lower(from_email) LIKE ? OR lower(ifnull(from_name, '')) LIKE ? OR lower(to_json) LIKE ? OR lower(cc_json) LIKE ?) AND account_id IN (${placeholders})${folderClause}${exclusion}${pageClause(before)} ORDER BY sent_at DESC, id DESC LIMIT ?`,
+        groupedImapSql({
+          withSearchText,
+          folder,
+          before,
+          exclusion,
+        }),
       )
-        .bind(...imapParams)
-        .all<ImapMessageRow>()
+        .bind(...params)
+        .all<ImapMessageRow & GroupedRow>()
       for (const row of rows.results) {
         const account = byId.get(row.account_id)
         if (account) {
-          messages.push(imapMessageSummary(row, account))
+          addHit(account, row, imapMessageSummary(row, account))
         }
       }
+    }
+    try {
+      await runImap(true)
     } catch (error) {
       if (!isSchemaError(error)) {
         throw error
       }
       // Databases created before migration 019 have no search_text column.
-      const legacyParams: (string | number)[] = [...Array(6).fill(needle), ...accountIds]
-      if (folder) {
-        legacyParams.push(folder)
-      }
-      legacyParams.push(...pageParams(before), limit)
-      const rows = await context.env.DB.prepare(
-        `SELECT * FROM imap_messages WHERE (lower(subject) LIKE ? OR lower(snippet) LIKE ? OR lower(from_email) LIKE ? OR lower(ifnull(from_name, '')) LIKE ? OR lower(to_json) LIKE ? OR lower(cc_json) LIKE ?) AND account_id IN (${placeholders})${folderClause}${exclusion}${pageClause(before)} ORDER BY sent_at DESC, id DESC LIMIT ?`,
-      )
-        .bind(...legacyParams)
-        .all<ImapMessageRow>()
-      for (const row of rows.results) {
-        const account = byId.get(row.account_id)
-        if (account) {
-          messages.push(imapMessageSummary(row, account))
-        }
-      }
+      await runImap(false)
     }
 
-    const relayClause = folder ? ' AND folder = ?' : ''
-    const relayParams: (string | number)[] = [...Array(7).fill(needle), ...accountIds]
-    if (folder) {
-      relayParams.push(folder)
-    }
-    relayParams.push(...pageParams(before), limit)
+    const relayParams: (string | number)[] = [
+      ...Array<string>(7).fill(needle),
+      accountIdsJson,
+      ...(folder ? [folder] : []),
+      ...imapCursorParams,
+      fetchLimit,
+    ]
     try {
       const rows = await context.env.DB.prepare(
-        `SELECT * FROM messages WHERE (lower(subject) LIKE ? OR lower(snippet) LIKE ? OR lower(body_text) LIKE ? OR lower(from_email) LIKE ? OR lower(ifnull(from_name, '')) LIKE ? OR lower(to_json) LIKE ? OR lower(cc_json) LIKE ?) AND account_id IN (${placeholders})${relayClause}${pageClause(before)} ORDER BY sent_at DESC, id DESC LIMIT ?`,
+        groupedRelaySql({ folder, before }),
       )
         .bind(...relayParams)
-        .all<MessageRow>()
+        .all<MessageRow & GroupedRow>()
       for (const row of rows.results) {
         const account = byId.get(row.account_id)
         if (account) {
-          messages.push(relayMessageSummary(row, account))
+          addHit(account, row, relayMessageSummary(row, account))
         }
       }
     } catch (error) {
@@ -179,31 +274,21 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     }
   }
 
-  messages.sort(compareByDateDesc)
-  // Search results are conversations too, like Gmail: matching messages of the
-  // same thread collapse into one row (counts refer to the matches on this page).
-  const grouped = new Map<string, MessageSummary>()
-  for (const message of messages) {
-    const key = message.threadKey ?? message.id
-    const existing = grouped.get(key)
-    if (!existing) {
-      grouped.set(key, { ...message, threadKey: key, threadCount: 1, threadUnread: message.unread ? 1 : 0 })
-      continue
+  const ordered = [...hits.values()].sort((left, right) => {
+    const delta = (Date.parse(right.date) || 0) - (Date.parse(left.date) || 0)
+    if (delta !== 0) {
+      return delta
     }
-    existing.threadCount = (existing.threadCount ?? 1) + 1
-    existing.threadUnread = (existing.threadUnread ?? 0) + (message.unread ? 1 : 0)
-    existing.unread = existing.unread || message.unread
-    if (new Date(message.date).getTime() > new Date(existing.date).getTime()) {
-      const count = existing.threadCount
-      const unreadCount = existing.threadUnread
-      Object.assign(existing, message)
-      existing.threadKey = key
-      existing.threadCount = count
-      existing.threadUnread = unreadCount
-    }
-  }
-  const page = pageOf([...grouped.values()].sort(compareByDateDesc), limit)
-  await searchLabels(context.env, page.items)
+    return left.key === right.key ? 0 : left.key < right.key ? 1 : -1
+  })
+  const pageHits = ordered.slice(0, limit)
+  const page = pageHits.map((hit) => hit.summary)
+  const last = pageHits[pageHits.length - 1]
+  const nextCursor =
+    ordered.length > limit && last
+      ? encodePageCursor({ date: last.date, id: last.key })
+      : null
+  await searchLabels(context.env, page)
 
   let contacts: ReturnType<typeof toContact>[] = []
   if (includeContacts) {
@@ -221,5 +306,5 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     }
   }
 
-  return json({ messages: page.items, contacts, errors: [], nextCursor: page.nextCursor })
+  return json({ messages: page, contacts, errors: [], nextCursor })
 }

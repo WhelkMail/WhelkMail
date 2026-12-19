@@ -93,6 +93,30 @@ async function finish(
   await statement.run()
 }
 
+function rowRecipientText(row: ImapMessageRow): string {
+  const parse = (value: string | null): { name?: string | null; email?: string }[] => {
+    try {
+      const parsed = JSON.parse(value ?? '[]') as unknown
+      return Array.isArray(parsed) ? (parsed as { name?: string | null; email?: string }[]) : []
+    } catch {
+      return []
+    }
+  }
+  const people = [
+    ...parse(row.to_json),
+    ...parse(row.cc_json),
+    ...parse(row.bcc_json),
+  ].map((item) => `${item.name ?? ''} ${item.email ?? ''}`)
+  let aliases: string[] = []
+  try {
+    const parsed = JSON.parse(row.aliases_json ?? '[]') as unknown
+    aliases = Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
+  } catch {
+    aliases = []
+  }
+  return [...people, ...aliases].join(' ')
+}
+
 async function runForward(env: Env, account: AccountRow, task: TaskRow): Promise<string> {
   // Re-read the filter: it may have been disabled or re-scoped after the task
   // was enqueued, and the send must reflect the current configuration.
@@ -104,8 +128,18 @@ async function runForward(env: Env, account: AccountRow, task: TaskRow): Promise
   if (!filter || !filter.enabled) {
     return 'skipped'
   }
+  let ownerEmail: string | null = null
   if (filter.account_id && filter.account_id !== account.id) {
-    return 'skipped'
+    // A relay account owns no mailbox: its filters match the mail addressed to
+    // its alias inside the IMAP mailbox. Do not discard them here, or a filter
+    // scoped to a forwarding address can never forward anything.
+    const owner = await env.DB.prepare('SELECT email, kind FROM accounts WHERE id = ?')
+      .bind(filter.account_id)
+      .first<{ email: string; kind: string }>()
+    if (!owner || owner.kind !== 'relay') {
+      return 'skipped'
+    }
+    ownerEmail = owner.email
   }
   let recipients: string[] = []
   try {
@@ -124,6 +158,12 @@ async function runForward(env: Env, account: AccountRow, task: TaskRow): Promise
     .first<ImapMessageRow>()
   if (!message) {
     return 'missing'
+  }
+  if (ownerEmail) {
+    const recipientsText = rowRecipientText(message).toLowerCase()
+    if (!recipientsText.includes(ownerEmail.toLowerCase())) {
+      return 'skipped'
+    }
   }
   return forwardFilteredMessage(env, account, task.target, recipients, message)
 }

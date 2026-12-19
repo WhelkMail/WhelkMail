@@ -213,6 +213,61 @@ describe('IMAP delete', () => {
   })
 })
 
+describe('IMAP append and move', () => {
+  it('returns UIDVALIDITY and UID from APPENDUID', async () => {
+    let appendTag = ''
+    const { socket } = fakeImap({
+      greeting,
+      respond: (tag, command) => {
+        if (command.startsWith('APPEND')) {
+          appendTag = tag
+          return '+ ready\r\n'
+        }
+        if (appendTag && tag === 'Subject:') {
+          return `${appendTag} OK [APPENDUID 88 9] APPEND completed\r\n`
+        }
+        return `${tag} OK\r\n`
+      },
+    })
+    const connection = await ImapConnection.open(config, 200, connectorOf(socket))
+    await expect(connection.append('Drafts', encoder.encode('Subject: x'))).resolves.toEqual({
+      uid: 9,
+      uidValidity: 88,
+    })
+  })
+
+  it('uses UID MOVE when the server advertises MOVE', async () => {
+    const { socket, state } = fakeImap({
+      greeting,
+      respond: (tag, command) =>
+        command.startsWith('CAPABILITY')
+          ? `* CAPABILITY IMAP4rev1 MOVE\r\n${tag} OK\r\n`
+          : `${tag} OK\r\n`,
+    })
+    const connection = await ImapConnection.open(config, 200, connectorOf(socket))
+    await connection.moveMany([3, 5], 'Archive')
+    const commands = state.sent.map((line) => line.replace(/^A\d+ /, ''))
+    expect(commands).toContain('UID MOVE 3,5 "Archive"')
+    expect(commands.some((command) => command.startsWith('UID COPY'))).toBe(false)
+  })
+
+  it('falls back to copy and delete when MOVE is not advertised', async () => {
+    const { socket, state } = fakeImap({
+      greeting,
+      respond: (tag, command) =>
+        command.startsWith('CAPABILITY')
+          ? `* CAPABILITY IMAP4rev1 UIDPLUS\r\n${tag} OK\r\n`
+          : `${tag} OK\r\n`,
+    })
+    const connection = await ImapConnection.open(config, 200, connectorOf(socket))
+    await connection.moveMany([3], 'Archive')
+    const commands = state.sent.map((line) => line.replace(/^A\d+ /, ''))
+    expect(commands).toContain('UID COPY 3 "Archive"')
+    expect(commands.some((command) => command.startsWith('UID MOVE'))).toBe(false)
+    expect(commands.some((command) => command.startsWith('UID STORE 3 +FLAGS'))).toBe(true)
+  })
+})
+
 describe('IMAP responses', () => {
   it('requests the forwarding headers a "to" filter matches on', () => {
     // These are the only place a forwarding alias appears when the forwarder

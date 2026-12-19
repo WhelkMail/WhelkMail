@@ -24,7 +24,14 @@ import {
 import { archiveStorageForDriver, getImapArchiveStorage } from './storage'
 import { archiveRemovalOutcome, archiveRemovalPlan } from './storage/purge-plan'
 import { recordCleanupFailures, type PurgeFailure } from './storage/cleanup-log'
-import { imapMessageId } from './mail/ids'
+import { imapMessageId, imapMessageIdPrefix } from './mail/ids'
+import { migrateLegacyMessageIds } from './sync-migrate'
+import {
+  acquireSyncLock,
+  releaseSyncLock,
+  renewSyncLock,
+  type SyncLock,
+} from './sync-locks'
 import {
   aliasAddresses,
   bodyText,
@@ -67,6 +74,8 @@ export interface SyncRow {
   total: number
   synced: number
   last_synced_at: string | null
+  retention_pruned: number
+  retention_cutoff: string | null
   updated_at: string
 }
 
@@ -95,6 +104,7 @@ export interface ImapMessageRow {
   has_attachments: number
   archived: number
   archive_key: string | null
+  filter_pending: number
   created_at: string
   updated_at: string
 }
@@ -356,12 +366,15 @@ async function transferLabels(
     return
   }
   const ids = headers.map((header) => header.id)
-  const keyPlaceholders = keys.map(() => '?').join(', ')
-  const idPlaceholders = ids.map(() => '?').join(', ')
+  const keysJson = JSON.stringify(keys)
+  const idsJson = JSON.stringify(ids)
   const stale = await env.DB.prepare(
-    `SELECT id, stable_key FROM imap_messages WHERE account_id = ? AND stable_key IN (${keyPlaceholders}) AND id NOT IN (${idPlaceholders})`,
+    `SELECT id, stable_key FROM imap_messages
+      WHERE account_id = ?
+        AND stable_key IN (SELECT value FROM json_each(?))
+        AND id NOT IN (SELECT value FROM json_each(?))`,
   )
-    .bind(accountId, ...keys, ...ids)
+    .bind(accountId, keysJson, idsJson)
     .all<{ id: string; stable_key: string }>()
   if (stale.results.length === 0) {
     return
@@ -379,12 +392,14 @@ async function transferLabels(
     oldKeyCount.set(row.stable_key, (oldKeyCount.get(row.stable_key) ?? 0) + 1)
   }
   const oldIds = stale.results.map((row) => row.id)
-  const oldPlaceholders = oldIds.map(() => '?').join(', ')
-  const labels = await env.DB.prepare(
-    `SELECT message_id, label_id FROM message_labels WHERE message_id IN (${oldPlaceholders})`,
-  )
-    .bind(...oldIds)
-    .all<{ message_id: string; label_id: string }>()
+  let labels: { results: { message_id: string; label_id: string }[] } = { results: [] }
+  if (oldIds.length > 0) {
+    labels = await env.DB.prepare(
+      'SELECT message_id, label_id FROM message_labels WHERE message_id IN (SELECT value FROM json_each(?))',
+    )
+      .bind(JSON.stringify(oldIds))
+      .all<{ message_id: string; label_id: string }>()
+  }
   const createdAt = new Date().toISOString()
   const statements: D1PreparedStatement[] = []
   const transferredOldIds = new Set<string>()
@@ -618,11 +633,10 @@ async function backfillAliases(
   await env.DB.batch(statements)
 
   if (folder === 'inbox' && updated.length > 0) {
-    const placeholders = updated.map(() => '?').join(', ')
     const rows = await env.DB.prepare(
-      `SELECT * FROM imap_messages WHERE id IN (${placeholders})`,
+      'SELECT * FROM imap_messages WHERE id IN (SELECT value FROM json_each(?))',
     )
-      .bind(...updated)
+      .bind(JSON.stringify(updated))
       .all<ImapMessageRow>()
     // The return value carries the forwarding matches: ignoring it keeps old
     // mail from being forwarded again.
@@ -685,7 +699,7 @@ async function backfillSnippets(
  * `has_words`/`doesnt_have` criteria, and the first sync pass would otherwise
  * leave that mail unlabelled forever.
  */
-async function reapplyFilters(env: Env, account: AccountRow, ids: string[]): Promise<void> {
+export async function reapplyFilters(env: Env, account: AccountRow, ids: string[]): Promise<void> {
   const unique = [...new Set(ids)]
   if (unique.length === 0) {
     return
@@ -698,9 +712,43 @@ async function reapplyFilters(env: Env, account: AccountRow, ids: string[]): Pro
     )
       .bind(...chunk)
       .all<ImapMessageRow>()
-    // The return value is the forwarding matches: applying labels from a body
-    // backfill never forwards old mail.
-    await applyFilters(env, account.id, rows.results.map((row) => imapMessageSummary(row, account)))
+    const pendingInbox = new Set(
+      rows.results
+        .filter((row) => row.folder === 'inbox' && Boolean(row.filter_pending))
+        .map((row) => row.id),
+    )
+    // The return value is the forwarding matches. A message whose filters were
+    // deferred until its body arrived (header-only ingest, cursor already past
+    // it) must still get its forward queued now; historical mail that was never
+    // marked pending is not forwarded retroactively.
+    const forwards = await applyFilters(
+      env,
+      account.id,
+      rows.results.map((row) => imapMessageSummary(row, account)),
+    )
+    if (pendingInbox.size > 0) {
+      for (const match of forwards) {
+        if (!match.messageId || !pendingInbox.has(match.messageId)) {
+          continue
+        }
+        await enqueueAutomationTask(env, {
+          accountId: account.id,
+          messageId: match.messageId,
+          kind: 'forward',
+          target: match.filterId,
+        })
+      }
+      const pendingIds = [...pendingInbox]
+      for (let pendingIndex = 0; pendingIndex < pendingIds.length; pendingIndex += 90) {
+        const pendingChunk = pendingIds.slice(pendingIndex, pendingIndex + 90)
+        const pendingPlaceholders = pendingChunk.map(() => '?').join(', ')
+        await env.DB.prepare(
+          `UPDATE imap_messages SET filter_pending = 0 WHERE id IN (${pendingPlaceholders})`,
+        )
+          .bind(...pendingChunk)
+          .run()
+      }
+    }
   }
 }
 
@@ -759,11 +807,11 @@ async function resolveThreadKeys(
   >()
   const list = [...wanted].slice(0, 100)
   if (list.length > 0) {
-    const placeholders = list.map(() => '?').join(', ')
     const rows = await env.DB.prepare(
-      `SELECT stable_key, thread_key, message_id FROM imap_messages WHERE account_id = ? AND stable_key IN (${placeholders})`,
+      `SELECT stable_key, thread_key, message_id FROM imap_messages
+        WHERE account_id = ? AND stable_key IN (SELECT value FROM json_each(?))`,
     )
-      .bind(accountId, ...list)
+      .bind(accountId, JSON.stringify(list))
       .all<{ stable_key: string; thread_key: string | null; message_id: string | null }>()
     for (const row of rows.results) {
       parents.set(row.stable_key, {
@@ -788,12 +836,11 @@ async function resolveThreadKeys(
   }
   const subjectList = [...subjects].slice(0, 100)
   if (subjectList.length > 0) {
-    const placeholders = subjectList.map(() => '?').join(', ')
     const rows = await env.DB.prepare(
       `SELECT subject, COALESCE(thread_key, stable_key) AS key FROM imap_messages
-       WHERE account_id = ? AND lower(subject) IN (${placeholders})`,
+       WHERE account_id = ? AND lower(subject) IN (SELECT value FROM json_each(?))`,
     )
-      .bind(accountId, ...subjectList)
+      .bind(accountId, JSON.stringify(subjectList))
       .all<{ subject: string; key: string }>()
     for (const row of rows.results) {
       const normalized = normalizeSubject(row.subject)
@@ -818,13 +865,12 @@ async function resolveThreadKeys(
     ),
   ].slice(0, 100)
   if (wantedParents.length > 0) {
-    const placeholders = wantedParents.map(() => '?').join(', ')
     const rows = await env.DB.prepare(
       `SELECT id, message_id, thread_key FROM messages
        WHERE account_id = ?
-         AND lower(replace(replace(message_id, '<', ''), '>', '')) IN (${placeholders})`,
+         AND lower(replace(replace(message_id, '<', ''), '>', '')) IN (SELECT value FROM json_each(?))`,
     )
-      .bind(accountId, ...wantedParents)
+      .bind(accountId, JSON.stringify(wantedParents))
       .all<{ id: string; message_id: string | null; thread_key: string | null }>()
     for (const row of rows.results) {
       const normalized = normalizeMessageId(row.message_id)
@@ -953,98 +999,6 @@ export async function backfillThreadKeys(
   return keys.size
 }
 
-const SYNC_LOCK_TTL_MS = 5 * 60 * 1000
-
-interface SyncLock {
-  expiresAt: number
-  owner: string | null
-}
-
-async function acquireSyncLock(
-  env: Env,
-  accountId: string,
-  folder: Folder,
-): Promise<SyncLock | null> {
-  const key = `${accountId}:${folder}`
-  const now = Date.now()
-  const expiresAt = now + SYNC_LOCK_TTL_MS
-  const owner = crypto.randomUUID()
-  try {
-    const result = await env.DB.prepare(
-      `INSERT INTO imap_sync_locks (lock_key, expires_at, owner) VALUES (?, ?, ?)
-       ON CONFLICT(lock_key) DO UPDATE SET expires_at = excluded.expires_at, owner = excluded.owner
-       WHERE imap_sync_locks.expires_at < ?`,
-    )
-      .bind(key, expiresAt, owner, now)
-      .run()
-    return (result.meta.changes ?? 0) > 0 ? { expiresAt, owner } : null
-  } catch (error) {
-    if (isSchemaError(error)) {
-      // Older databases may not have the lock table or owner column; run unlocked.
-      return { expiresAt: 0, owner: null }
-    }
-    throw error
-  }
-}
-
-async function renewSyncLock(
-  env: Env,
-  accountId: string,
-  folder: Folder,
-  lock: SyncLock,
-): Promise<void> {
-  if (!lock.owner) {
-    return
-  }
-  try {
-    const result = await env.DB.prepare(
-      'UPDATE imap_sync_locks SET expires_at = ? WHERE lock_key = ? AND owner = ?',
-    )
-      .bind(Date.now() + SYNC_LOCK_TTL_MS, `${accountId}:${folder}`, lock.owner)
-      .run()
-    if ((result.meta.changes ?? 0) === 0) {
-      throw new Error('Sync lock lost to another worker')
-    }
-  } catch (error) {
-    if (isSchemaError(error)) {
-      return
-    }
-    throw error
-  }
-}
-
-async function releaseSyncLock(
-  env: Env,
-  accountId: string,
-  folder: Folder,
-  lock: SyncLock,
-): Promise<void> {
-  if (!lock.owner) {
-    return
-  }
-  try {
-    await env.DB.prepare(
-      'DELETE FROM imap_sync_locks WHERE lock_key = ? AND owner = ?',
-    )
-      .bind(`${accountId}:${folder}`, lock.owner)
-      .run()
-  } catch {
-    // The lock expires on its own; release is best effort.
-  }
-}
-
-export async function cleanupExpiredSyncLocks(env: Env): Promise<void> {
-  try {
-    await env.DB.prepare('DELETE FROM imap_sync_locks WHERE expires_at < ?')
-      .bind(Date.now())
-      .run()
-  } catch (error) {
-    if (!isSchemaError(error)) {
-      throw error
-    }
-  }
-}
-
 export async function runSyncChunk(
   env: Env,
   account: AccountRow,
@@ -1130,6 +1084,7 @@ async function runSyncChunkLocked(
           .all<ArchiveRow>()
         await removeArchiveObjects(env, account, archived.results)
       }
+      const legacyPrefix = `${imapMessageIdPrefix(account.id, folder)}%`
       await env.DB.batch([
         env.DB.prepare('DELETE FROM message_labels WHERE account_id = ? AND folder = ?').bind(
           account.id,
@@ -1139,10 +1094,17 @@ async function runSyncChunkLocked(
           account.id,
           folder,
         ),
+        // The previous generation's automation references belong to UIDs that
+        // no longer exist: keep them from matching a new message that reuses
+        // the same UID.
+        env.DB.prepare('DELETE FROM forward_log WHERE message_id LIKE ?').bind(legacyPrefix),
+        env.DB.prepare('DELETE FROM auto_reply_log WHERE message_id LIKE ?').bind(legacyPrefix),
+        env.DB.prepare('DELETE FROM deletion_log WHERE message_id LIKE ?').bind(legacyPrefix),
+        env.DB.prepare('DELETE FROM automation_tasks WHERE message_id LIKE ?').bind(legacyPrefix),
         // UIDs restart at 1 under the new UIDVALIDITY: the automation cursor is
         // reset too, otherwise a high old value would hide every new message.
         env.DB.prepare(
-          'UPDATE imap_sync SET notified_uid = 0, automation_ready = 0 WHERE account_id = ? AND folder = ?',
+          'UPDATE imap_sync SET notified_uid = 0, automation_ready = 0, retention_pruned = 0, retention_cutoff = NULL WHERE account_id = ? AND folder = ?',
         ).bind(account.id, folder),
       ])
       await env.DB.prepare(
@@ -1154,9 +1116,11 @@ async function runSyncChunkLocked(
       maxUid = 0
       minUid = 0
       backfillDone = false
+    } else {
+      await migrateLegacyMessageIds(env, account.id, folder, details.uidValidity)
     }
 
-    if (backfillDone && shouldResumeBackfill(row, details.exists)) {
+    if (backfillDone && shouldResumeBackfill(row, details.exists, row?.retention_pruned ?? 0)) {
       const resumed = rewindBackfillWindow({ maxUid, minUid })
       console.log(
         `[sync] ${account.id}/${folder} resuming incomplete backfill mirror=${row?.synced ?? 0} total=${details.exists} minUid=${minUid}->${resumed.minUid}`,
@@ -1209,7 +1173,7 @@ async function runSyncChunkLocked(
       for (const header of headers) {
         const email = await parseHeaders(header.header)
         const from = toMailbox(email.from)
-        const id = imapMessageId(account.id, folder, header.uid)
+        const id = imapMessageId(account.id, folder, header.uid, details.uidValidity)
         const key = stableKey(account.id, email)
         parsed.push({
           header,
@@ -1250,10 +1214,27 @@ async function runSyncChunkLocked(
             has_attachments: header.hasAttachments ? 1 : 0,
             archived: 0,
             archive_key: null,
+            filter_pending: 0,
             created_at: now,
             updated_at: now,
           },
         })
+      }
+
+      let retentionSkipped = 0
+      if (folder !== 'draft' && row?.retention_cutoff) {
+        const cutoff = row.retention_cutoff
+        const kept = parsed.filter((item) => item.row.sent_at >= cutoff)
+        retentionSkipped = parsed.length - kept.length
+        parsed.length = 0
+        parsed.push(...kept)
+      }
+      if (retentionSkipped > 0) {
+        await env.DB.prepare(
+          'UPDATE imap_sync SET retention_pruned = retention_pruned + ? WHERE account_id = ? AND folder = ?',
+        )
+          .bind(retentionSkipped, account.id, folder)
+          .run()
       }
 
       if (parsed.length > 0) {

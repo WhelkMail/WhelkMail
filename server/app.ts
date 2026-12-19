@@ -1,5 +1,5 @@
 import type { Env } from '../functions/_lib/env'
-import { fail, HttpError } from '../functions/_lib/http'
+import { fail, responseForError } from '../functions/_lib/http'
 import { passwordGuard } from '../functions/_lib/password-guard'
 import {
   originGuard,
@@ -77,9 +77,9 @@ export async function handleRequest(
     }
     return withSecurityHeaders(response)
   } catch (error) {
-    if (error instanceof HttpError) {
-      return withSecurityHeaders(fail(error.message, error.status))
-    }
-    return withSecurityHeaders(fail('Internal error', 500, undefined, 'internal'))
+    const response = responseForError(error)
+    return withSecurityHeaders(
+      response ?? fail('Internal error', 500, undefined, 'internal'),
+    )
   }
 }

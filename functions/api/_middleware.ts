@@ -1,5 +1,5 @@
 import type { Env } from '../_lib/env'
-import { fail, HttpError } from '../_lib/http'
+import { fail, responseForError } from '../_lib/http'
 import { passwordGuard } from '../_lib/password-guard'
 import {
   originGuard,
@@ -42,9 +42,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
     return withSecurityHeaders(await context.next())
   } catch (error) {
-    if (error instanceof HttpError) {
-      return withSecurityHeaders(fail(error.message, error.status))
-    }
-    return withSecurityHeaders(fail('Internal error', 500, undefined, 'internal'))
+    const response = responseForError(error)
+    return withSecurityHeaders(
+      response ?? fail('Internal error', 500, undefined, 'internal'),
+    )
   }
 }

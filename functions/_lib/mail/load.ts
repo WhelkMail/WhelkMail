@@ -31,8 +31,18 @@ export interface LoadedRaw {
   folder: Folder
   source: 'imap' | 'archive' | 'cache' | 'storage'
   needsSeen: boolean
+  uidValidity: number | null
 }
 
+/**
+ * Read the raw EML of a message from the cheapest and most durable source.
+ *
+ * An archived copy is looked up both from the mirror row (`archive_key`) and
+ * from the independent `archived_messages` index. The index is what makes the
+ * archive readable after the mirror row disappeared (retention, prune, folder
+ * move) or after the message was removed from the provider: keeping the EML in
+ * R2/Drive is useless if the only route to it lived on a row that is gone.
+ */
 export async function loadRaw(
   env: Env,
   id: string,
@@ -44,47 +54,117 @@ export async function loadRaw(
     if (!account || account.kind !== 'imap') {
       return null
     }
+    let mirror: {
+      archive_key: string | null
+      archive_driver: string | null
+      uid_validity: number | null
+    } | null = null
+    try {
+      mirror = await env.DB.prepare(
+        'SELECT archive_key, archive_driver, uid_validity FROM imap_messages WHERE id = ?',
+      )
+        .bind(id)
+        .first<{ archive_key: string | null; archive_driver: string | null; uid_validity: number | null }>()
+    } catch (error) {
+      if (!isSchemaError(error)) {
+        throw error
+      }
+    }
+    const expectedValidity = imapId.uidValidity ?? mirror?.uid_validity ?? null
+
     const cached = await getCachedBody(env, id)
     if (cached) {
       const needsSeen =
         markRead &&
         imapId.folder !== 'draft' &&
         (await markMirrorRead(env, id))
-      return { bytes: cached, account, folder: imapId.folder, source: 'cache', needsSeen }
+      return {
+        bytes: cached,
+        account,
+        folder: imapId.folder,
+        source: 'cache',
+        needsSeen,
+        uidValidity: expectedValidity,
+      }
     }
-    try {
-      const mirror = await env.DB.prepare(
-        'SELECT archive_key, archive_driver FROM imap_messages WHERE id = ?',
-      )
-        .bind(id)
-        .first<{ archive_key: string | null; archive_driver: string | null }>()
-      if (mirror?.archive_key) {
-        // The account may have switched its archive backend since this body was
-        // written: ask the recorded driver first, then the other one.
-        for (const archiveStorage of archiveStorageCandidates(env, account, mirror.archive_driver)) {
-          const object = await archiveStorage.get(mirror.archive_key)
-          if (!object) {
-            continue
-          }
-          const bytes = new Uint8Array(await new Response(object.body).arrayBuffer())
-          const needsSeen =
-            markRead &&
-            imapId.folder !== 'draft' &&
-            (await markMirrorRead(env, id))
-          await putCachedBody(
-            env,
-            { messageId: id, accountId: account.id, folder: imapId.folder, uid: imapId.uid },
-            bytes,
-          )
-          return { bytes, account, folder: imapId.folder, source: 'archive', needsSeen }
+
+    const readArchived = async (
+      key: string,
+      driver: string | null | undefined,
+    ): Promise<Uint8Array | null> => {
+      for (const archiveStorage of archiveStorageCandidates(env, account, driver)) {
+        const object = await archiveStorage.get(key)
+        if (!object) {
+          continue
+        }
+        return new Uint8Array(await new Response(object.body).arrayBuffer())
+      }
+      return null
+    }
+
+    let archived: Uint8Array | null = null
+    if (mirror?.archive_key) {
+      try {
+        archived = await readArchived(mirror.archive_key, mirror.archive_driver)
+      } catch (error) {
+        if (!isSchemaError(error)) {
+          throw error
         }
       }
-    } catch (error) {
-      if (!isSchemaError(error)) {
-        throw error
+    }
+    if (!archived) {
+      // The mirror row may be gone (retention, folder move, UIDVALIDITY reset)
+      // while the archived object still exists: the index outlives the row.
+      try {
+        const indexed = await env.DB.prepare(
+          `SELECT storage_driver, storage_key FROM archived_messages
+           WHERE original_message_id = ? AND account_id = ?
+           ORDER BY archived_at DESC LIMIT 1`,
+        )
+          .bind(id, account.id)
+          .first<{ storage_driver: string; storage_key: string }>()
+        if (indexed) {
+          archived = await readArchived(indexed.storage_key, indexed.storage_driver)
+        }
+      } catch (error) {
+        if (!isSchemaError(error)) {
+          throw error
+        }
       }
     }
-    const bytes = await fetchMessage(env, account, imapId.folder, imapId.uid, markRead)
+    if (archived) {
+      const needsSeen =
+        markRead &&
+        imapId.folder !== 'draft' &&
+        (await markMirrorRead(env, id))
+      await putCachedBody(
+        env,
+        { messageId: id, accountId: account.id, folder: imapId.folder, uid: imapId.uid },
+        archived,
+      )
+      return {
+        bytes: archived,
+        account,
+        folder: imapId.folder,
+        source: 'archive',
+        needsSeen,
+        uidValidity: expectedValidity,
+      }
+    }
+
+    // Without a UIDVALIDITY (a stale three-part id whose mirror row is gone)
+    // fetching by UID alone cannot prove it is the same message: fail closed.
+    if (expectedValidity === null) {
+      return null
+    }
+    const bytes = await fetchMessage(
+      env,
+      account,
+      imapId.folder,
+      imapId.uid,
+      markRead,
+      expectedValidity,
+    )
     if (markRead && imapId.folder !== 'draft') {
       await markMirrorRead(env, id)
     }
@@ -93,7 +173,14 @@ export async function loadRaw(
       { messageId: id, accountId: account.id, folder: imapId.folder, uid: imapId.uid },
       bytes,
     )
-    return { bytes, account, folder: imapId.folder, source: 'imap', needsSeen: false }
+    return {
+      bytes,
+      account,
+      folder: imapId.folder,
+      source: 'imap',
+      needsSeen: false,
+      uidValidity: expectedValidity,
+    }
   }
 
   const relayId = parseRelayMessageId(id)
@@ -116,7 +203,14 @@ export async function loadRaw(
     if (!bytes) {
       return null
     }
-    return { bytes, account, folder: row.folder as Folder, source: 'storage', needsSeen: false }
+    return {
+      bytes,
+      account,
+      folder: row.folder as Folder,
+      source: 'storage',
+      needsSeen: false,
+      uidValidity: pointer.uidValidity ?? null,
+    }
   }
   // An account can switch destination; the object still lives wherever this
   // row was written, so read it with the driver stored next to the key.
@@ -129,5 +223,12 @@ export async function loadRaw(
     return null
   }
   const bytes = new Uint8Array(await new Response(object.body).arrayBuffer())
-  return { bytes, account, folder: row.folder as Folder, source: 'storage', needsSeen: false }
+  return {
+    bytes,
+    account,
+    folder: row.folder as Folder,
+    source: 'storage',
+    needsSeen: false,
+    uidValidity: null,
+  }
 }

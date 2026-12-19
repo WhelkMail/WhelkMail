@@ -230,3 +230,17 @@ logo: at status bar size they only add noise. After changing the files, bump
 | `db/` | schema and migrations |
 | `scripts/` | helper scripts (VAPID keys, migrations, worker config, publishing) |
 | `tests/` | Vitest suites |
+
+
+## Optional integration tests
+
+`tests/integration/` is skipped unless `IMAP_TEST_HOST` is set. To run it
+against a real IMAP/SMTP server with TLS (GreenMail, see
+`deploy/test/compose.yml`):
+
+```bash
+docker compose -f deploy/test/compose.yml up -d
+IMAP_TEST_HOST=127.0.0.1 IMAP_TEST_PORT=3993 IMAP_TEST_TLS=tls \
+IMAP_TEST_USER=test@example.com IMAP_TEST_PASSWORD=test \
+NODE_TLS_REJECT_UNAUTHORIZED=0 npm run test:integration
+```

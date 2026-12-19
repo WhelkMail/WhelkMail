@@ -29,6 +29,8 @@ export interface ForwardLogSummary {
 export interface FilterForwardMatch {
   filterId: string
   forwardTo: string[]
+  /** Message that matched: lets deferred passes queue the right forward. */
+  messageId?: string
 }
 
 export function parseStringArray(value: string): string[] {
@@ -70,7 +72,7 @@ function includesText(haystack: string, needle: string): boolean {
   return haystack.toLowerCase().includes(needle.trim().toLowerCase())
 }
 
-function recipientText(message: MessageSummary): string {
+export function recipientText(message: MessageSummary): string {
   const recipients = [...message.to, ...message.cc, ...message.bcc]
     .map((item) => `${item.name ?? ''} ${item.email}`)
     .join(' ')
@@ -92,11 +94,19 @@ export interface FilterMatchContext {
   accountIsRelay?: boolean
 }
 
-export function matchesFilter(
+export type FilterEvaluation = 'match' | 'defer' | 'no'
+
+/**
+ * Three-way filter decision: 'defer' means the headers matched (or could not
+ * exclude the message) but the word criteria need the body, which has not been
+ * indexed yet. The caller can record that state and re-evaluate once the body
+ * arrives instead of treating it as a permanent non-match.
+ */
+export function evaluateFilter(
   filter: MailFilter,
   message: MessageSummary,
   context: FilterMatchContext = {},
-): boolean {
+): FilterEvaluation {
   const sender = `${message.from.name ?? ''} ${message.from.email}`
   const recipients = recipientText(message)
   // An empty accountId is a filter for every account; otherwise it only sees
@@ -104,40 +114,47 @@ export function matchesFilter(
   // its automatic label follows the address into the mailbox that receives it.
   if (filter.accountId && filter.accountId !== message.accountId) {
     if (!context.accountIsRelay || !context.accountEmail) {
-      return false
+      return 'no'
     }
     if (!includesText(recipients, context.accountEmail)) {
-      return false
+      return 'no'
     }
   }
   const haystack = `${sender} ${recipients} ${message.subject} ${message.snippet}`
   // A header-only message has no snippet yet, and the body is indexed later.
-  // Treating that empty snippet as real text made "has words" filters never match
-  // and, worse, "doesn't have" filters match every new message. Leave the
-  // decision to the pass that runs once the body is indexed.
+  // Treating that empty snippet as real text made "has words" filters never
+  // match and, worse, "doesn't have" filters match every new message.
   const bodyKnown = message.snippet.trim().length > 0
-  if ((filter.hasWords || filter.doesntHave) && !bodyKnown) {
-    return false
-  }
   if (filter.from && !includesText(sender, filter.from)) {
-    return false
+    return 'no'
   }
   if (filter.to && !includesText(recipients, filter.to)) {
-    return false
+    return 'no'
   }
   if (filter.subject && !includesText(message.subject, filter.subject)) {
-    return false
-  }
-  if (filter.hasWords && !includesText(haystack, filter.hasWords)) {
-    return false
-  }
-  if (filter.doesntHave && includesText(haystack, filter.doesntHave)) {
-    return false
+    return 'no'
   }
   if (filter.hasAttachment && !message.hasAttachments) {
-    return false
+    return 'no'
   }
-  return true
+  if ((filter.hasWords || filter.doesntHave) && !bodyKnown) {
+    return 'defer'
+  }
+  if (filter.hasWords && !includesText(haystack, filter.hasWords)) {
+    return 'no'
+  }
+  if (filter.doesntHave && includesText(haystack, filter.doesntHave)) {
+    return 'no'
+  }
+  return 'match'
+}
+
+export function matchesFilter(
+  filter: MailFilter,
+  message: MessageSummary,
+  context: FilterMatchContext = {},
+): boolean {
+  return evaluateFilter(filter, message, context) === 'match'
 }
 
 export async function labelsExist(env: Env, labelIds: string[]): Promise<boolean> {
@@ -157,6 +174,7 @@ export async function applyFilters(
   env: Env,
   accountId: string,
   messages: MessageSummary[],
+  options: { markDeferred?: boolean } = {},
 ): Promise<FilterForwardMatch[]> {
   if (messages.length === 0) {
     return []
@@ -224,6 +242,7 @@ export async function applyFilters(
           }
         }
       }
+      let deferred = false
       for (const filter of filters) {
         // A relay account stores no incoming mail: its mail lives in the IMAP
         // mailbox the address forwards to. Match its automatic label against the
@@ -236,15 +255,32 @@ export async function applyFilters(
         if (filter.accountId && filter.accountId !== accountId && !context) {
           continue
         }
-        if (!matchesFilter(filter, message, context)) {
+        const verdict = evaluateFilter(filter, message, context)
+        if (verdict === 'defer') {
+          deferred = true
+          continue
+        }
+        if (verdict !== 'match') {
           continue
         }
         if (filter.forwardTo.length > 0) {
-          forwards.push({ filterId: filter.id, forwardTo: filter.forwardTo })
+          forwards.push({ filterId: filter.id, forwardTo: filter.forwardTo, messageId: message.id })
         }
         for (const labelId of filter.labelIds) {
           addLabel(labelId)
         }
+      }
+      if (
+        deferred &&
+        options.markDeferred &&
+        message.folder === 'inbox' &&
+        message.id.startsWith('i_')
+      ) {
+        statements.push(
+          env.DB.prepare(
+            'UPDATE imap_messages SET filter_pending = 1 WHERE id = ? AND filter_pending = 0',
+          ).bind(message.id),
+        )
       }
     }
     if (statements.length > 0) {

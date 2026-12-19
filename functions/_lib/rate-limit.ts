@@ -10,19 +10,58 @@ interface AttemptRow {
   blocked_until: number | null
 }
 
+function truncate(value: string): string {
+  const trimmed = value.trim()
+  return trimmed ? trimmed.slice(0, 64) : 'unknown'
+}
+
+function trustedHops(env: Pick<Env, 'TRUSTED_PROXY_HOPS'> | undefined): number {
+  const raw = env?.TRUSTED_PROXY_HOPS
+  if (raw === undefined || raw === '') {
+    return 1
+  }
+  const hops = Number(raw)
+  return Number.isInteger(hops) && hops >= 0 && hops <= 10 ? hops : 1
+}
+
 /**
  * The client address used for rate limiting.
  *
- * On Cloudflare `CF-Connecting-IP` is set by the platform and cannot be forged.
- * Behind a self-hosted proxy (the Node/Docker entry) `X-Forwarded-For` is built
- * by the client and by each proxy in turn, so the **last** entry is the address
- * the closest proxy saw. Taking the first one, as this used to, let anyone bypass
- * the login rate limit by sending their own header.
+ * Cloudflare and Docker need different trust models:
+ * - Cloudflare sets `CF-Connecting-IP` at the edge and cannot be forged by the
+ *   client; the platform runtime is assumed unless the Node entry set
+ *   `RUNTIME=node`.
+ * - Behind a self-hosted reverse proxy, `CF-Connecting-IP` is just a header a
+ *   client can send if the proxy does not strip it, so it is ignored. The
+ *   address is taken from `X-Forwarded-For` at the position written by the
+ *   configured number of trusted proxy hops (`TRUSTED_PROXY_HOPS`, default 1),
+ *   or from the TCP peer recorded by the Node entry when no proxy is trusted.
  */
-export function clientIp(request: Request): string {
-  const direct = request.headers.get('CF-Connecting-IP')
-  if (direct) {
-    return direct.slice(0, 64)
+export function clientIp(
+  request: Request,
+  env?: Pick<Env, 'RUNTIME' | 'TRUSTED_PROXY_HOPS'>,
+): string {
+  const runtime = env?.RUNTIME ?? 'cloudflare'
+  if (runtime !== 'node') {
+    const direct = request.headers.get('CF-Connecting-IP')
+    if (direct) {
+      return truncate(direct)
+    }
+    const chain = request.headers.get('X-Forwarded-For')
+    if (!chain) {
+      return 'unknown'
+    }
+    const entries = chain
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+    return entries.length > 0 ? truncate(entries[entries.length - 1]) : 'unknown'
+  }
+
+  const hops = trustedHops(env)
+  if (hops === 0) {
+    const peer = request.headers.get('x-whelkmail-peer')
+    return peer ? truncate(peer) : 'unknown'
   }
   const chain = request.headers.get('X-Forwarded-For')
   if (!chain) {
@@ -32,8 +71,11 @@ export function clientIp(request: Request): string {
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean)
-  const closest = entries[entries.length - 1]
-  return closest ? closest.slice(0, 64) : 'unknown'
+  const index = entries.length - hops
+  if (index < 0 || index >= entries.length) {
+    return 'unknown'
+  }
+  return truncate(entries[index])
 }
 
 export async function checkLoginRate(

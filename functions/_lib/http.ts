@@ -34,11 +34,69 @@ export async function readJson<T>(request: Request): Promise<T> {
   if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
     throw new HttpError(413, 'Payload too large')
   }
+  // Content-Length is only a hint (chunked bodies and forged headers exist):
+  // count the bytes while reading and stop at the same limit.
+  let bytes: Uint8Array
+  if (!request.body) {
+    bytes = new Uint8Array(0)
+  } else {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) {
+          break
+        }
+        if (!value || value.byteLength === 0) {
+          continue
+        }
+        total += value.byteLength
+        if (total > MAX_JSON_BYTES) {
+          await reader.cancel().catch(() => undefined)
+          throw new HttpError(413, 'Payload too large')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        // already released/cancelled
+      }
+    }
+    bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+  }
   try {
-    return (await request.json()) as T
+    return JSON.parse(new TextDecoder().decode(bytes)) as T
   } catch {
     throw new HttpError(400, 'Invalid JSON')
   }
+}
+
+/** Map known error types to their API response, or null for unexpected errors. */
+export function responseForError(error: unknown): Response | null {
+  if (error instanceof HttpError) {
+    return fail(error.message, error.status)
+  }
+  if (
+    error &&
+    typeof error === 'object' &&
+    (error as { code?: unknown }).code === 'uidvalidity_changed'
+  ) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : 'Folder UIDVALIDITY changed; run a new sync before retrying'
+    return fail(message, 409, undefined, 'uidvalidity_changed')
+  }
+  return null
 }
 
 export class HttpError extends Error {

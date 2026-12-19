@@ -48,6 +48,7 @@ class NodeMailSocket implements MailSocketLike {
     const socket = this.socket
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null
     let closed = false
+    let paused = false
 
     const finish = () => {
       if (closed) {
@@ -69,6 +70,16 @@ class NodeMailSocket implements MailSocketLike {
             streamController.enqueue(new Uint8Array(chunk))
           } catch {
             // The consumer went away; keep draining the socket.
+          }
+          // Pause the TCP socket when the consumer is slower than the server:
+          // otherwise a large IMAP literal is buffered in memory without bound.
+          if (
+            streamController.desiredSize !== null &&
+            streamController.desiredSize <= 0 &&
+            !paused
+          ) {
+            paused = true
+            socket.pause()
           }
         }
         const onEnd = () => {
@@ -104,6 +115,12 @@ class NodeMailSocket implements MailSocketLike {
         socket.once('end', onEnd)
         socket.once('close', onClose)
         socket.on('error', onError)
+      },
+      pull: () => {
+        if (paused) {
+          paused = false
+          socket.resume()
+        }
       },
       cancel: () => {
         this.detachReadable()

@@ -24,6 +24,7 @@ const seenSchema = z.union([
 interface SeenGroup {
   accountId: string
   folder: Folder
+  uidValidity: number | null
   ids: string[]
   uids: number[]
 }
@@ -47,8 +48,8 @@ async function updateMirrorSeen(
   let updated = 0
   const unread = unreadValue(seen)
   const now = new Date().toISOString()
-  for (let index = 0; index < uids.length; index += 100) {
-    const chunk = uids.slice(index, index + 100)
+  for (let index = 0; index < uids.length; index += 50) {
+    const chunk = uids.slice(index, index + 50)
     const placeholders = chunk.map(() => '?').join(', ')
     const result = await env.DB.prepare(
       `UPDATE imap_messages SET unread = ?, updated_at = ?
@@ -107,10 +108,12 @@ async function runSeen(context: Parameters<PagesFunction<Env>>[0]): Promise<Resp
     for (const id of [...new Set(parsed.data.ids)]) {
       const imap = parseImapMessageId(id)
       if (imap) {
-        const key = `${imap.accountId}|${imap.folder}`
+        const uidValidity = imap.uidValidity ?? null
+        const key = `${imap.accountId}|${imap.folder}|${uidValidity ?? ''}`
         const group = groups.get(key) ?? {
           accountId: imap.accountId,
           folder: imap.folder,
+          uidValidity,
           ids: [],
           uids: [],
         }
@@ -143,7 +146,14 @@ async function runSeen(context: Parameters<PagesFunction<Env>>[0]): Promise<Resp
         continue
       }
       try {
-        await markMessagesSeen(context.env, account, group.folder, group.uids, seen)
+        await markMessagesSeen(
+          context.env,
+          account,
+          group.folder,
+          group.uids,
+          seen,
+          group.uidValidity,
+        )
         updated += await updateMirrorSeen(
           context.env,
           account.id,

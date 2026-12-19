@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
+import DOMPurify from 'dompurify'
 import {
   AlertCircle,
   ArrowLeft,
@@ -59,6 +60,67 @@ interface ReadingPaneProps {
   actionBusy?: boolean
 }
 
+let sanitizerHooksInstalled = false
+
+function sanitizeEmailHtml(html: string): string {
+  if (!sanitizerHooksInstalled) {
+    // Links always open in a new sandboxed context, never in the app frame.
+    DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+      if (node.tagName === 'A') {
+        node.setAttribute('target', '_blank')
+        node.setAttribute('rel', 'noopener noreferrer')
+      }
+    })
+    sanitizerHooksInstalled = true
+  }
+  return DOMPurify.sanitize(html, {
+    // Email HTML needs inline styles and its own <style> blocks, but scripts,
+    // frames, forms and active embeds are never part of a readable message.
+    FORBID_TAGS: [
+      'script',
+      'iframe',
+      'frame',
+      'frameset',
+      'object',
+      'embed',
+      'base',
+      'meta',
+      'link',
+      'form',
+      'input',
+      'button',
+      'textarea',
+      'select',
+      'option',
+      'svg',
+      'math',
+    ],
+    FORBID_ATTR: ['srcset'],
+    ADD_TAGS: ['style'],
+    ADD_ATTR: ['target'],
+    ALLOW_DATA_ATTR: true,
+    // cid: is rewritten to an attachment URL before sanitization; data: is
+    // still needed for inline cid images and relative attachment URLs.
+    ALLOW_UNKNOWN_PROTOCOLS: false,
+  })
+}
+
+function rewriteCidImages(html: string, cidMap: Map<string, string>): string {
+  if (cidMap.size === 0) {
+    return html
+  }
+  return html.replace(/\bsrc\s*=\s*(["'])cid:([^"']+)\1/gi, (match, quote: string, cid: string) => {
+    let key = cid
+    try {
+      key = decodeURIComponent(cid)
+    } catch {
+      // Keep the raw content id if it is not valid percent-encoding.
+    }
+    const url = cidMap.get(key.replace(/[<>]/g, ''))
+    return url ? `src=${quote}${url}${quote}` : match
+  })
+}
+
 function emailDocument(
   html: string,
   allowImages: boolean,
@@ -70,29 +132,9 @@ function emailDocument(
   const background = dark ? '#0f172a' : '#fff'
   const foreground = dark ? '#e5e7eb' : '#202124'
   const link = dark ? '#93c5fd' : '#1a73e8'
-  const clean = html
-    .replace(/\bsrc\s*=\s*(["'])cid:([^"']+)\1/gi, (match, quote: string, cid: string) => {
-      let key = cid
-      try {
-        key = decodeURIComponent(cid)
-      } catch {
-        // Keep the raw content id if it is not valid percent-encoding.
-      }
-      const url = cidMap.get(key.replace(/[<>]/g, ''))
-      return url ? `src=${quote}${url}${quote}` : match
-    })
-    .replace(/<\s*(script|iframe|object|embed)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-    .replace(/<\s*base[^>]*>/gi, '')
-    .replace(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
-    .replace(
-      /<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi,
-      '',
-    )
-    .replace(/<a\b([^>]*)>/gi, (match, attrs: string) =>
-      /\btarget\s*=/i.test(attrs)
-        ? match.replace(/\btarget\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, 'target="_blank"')
-        : `<a${attrs} target="_blank" rel="noopener noreferrer">`,
-    )
+  // DOMPurify works on the DOM instead of regexes, so malformed tags, nested
+  // attributes and namespaced active content cannot slip past the sanitizer.
+  const clean = sanitizeEmailHtml(rewriteCidImages(html, cidMap))
   const style = [
     `html,body{margin:0;padding:0;background:${background}}`,
     'body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;',
@@ -545,7 +587,7 @@ export function ReadingPane({
                     <iframe
                       ref={frameRef}
                       title={message.subject || t('list.noSubject')}
-                      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+                      sandbox="allow-same-origin allow-popups"
                       srcDoc={emailDocument(
                         html,
                         showImages,
