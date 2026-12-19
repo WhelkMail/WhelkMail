@@ -75,7 +75,7 @@ async function mockApi(page: Page, authenticated: boolean): Promise<void> {
     else if (url.pathname === '/api/health') {
       body = {
         ok: true,
-        version: '1.9.0',
+        version: '1.9.1',
         driveConfigured: false,
         r2Configured: false,
         relayConfigured: false,
@@ -93,7 +93,7 @@ async function mockApi(page: Page, authenticated: boolean): Promise<void> {
     else if (url.pathname === '/api/contacts') body = { contacts: [] }
     else if (url.pathname === '/api/update') {
       body = {
-        installed: '1.9.0',
+        installed: '1.9.1',
         latest: null,
         releaseName: null,
         releaseUrl: null,
