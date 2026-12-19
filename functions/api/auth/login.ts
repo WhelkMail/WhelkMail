@@ -31,7 +31,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       { 'Retry-After': String(rate.retryAfter) },
     )
   }
-  if (!body.password || !(await verifyPassword(context.env, body.password))) {
+  if (typeof body.password !== 'string' || !(await verifyPassword(context.env, body.password))) {
     await recordLoginFailure(context.env, ip)
     return fail('Invalid password', 401, undefined, 'login_failed')
   }

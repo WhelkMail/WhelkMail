@@ -41,7 +41,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     }
     // A stolen session must not be able to install its own authenticator: the
     // password is the one secret an attacker holding a cookie does not have.
-    if (!body.password || !(await verifyPassword(context.env, body.password))) {
+    if (typeof body.password !== 'string' || !(await verifyPassword(context.env, body.password))) {
       return fail('Invalid password', 401, undefined, 'login_failed')
     }
     const secret = generateTotpSecret()
@@ -56,14 +56,14 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     if (enabled) {
       return fail('Two-factor authentication is already enabled', 400, undefined, 'totp_already_enabled')
     }
-    if (!body.password || !(await verifyPassword(context.env, body.password))) {
+    if (typeof body.password !== 'string' || !(await verifyPassword(context.env, body.password))) {
       return fail('Invalid password', 401, undefined, 'login_failed')
     }
     const secret = await getPendingSecret(context.env)
     if (!secret) {
       return fail('Start the setup first', 400, undefined, 'totp_setup_missing')
     }
-    if (!body.code || !(await verifyTotp(secret, body.code))) {
+    if (typeof body.code !== 'string' || !(await verifyTotp(secret, body.code))) {
       return fail('Invalid authentication code', 400, undefined, 'totp_invalid')
     }
     const recoveryCodes = generateRecoveryCodes()
@@ -78,10 +78,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     if (!enabled) {
       return fail('Two-factor authentication is not enabled', 400, undefined, 'totp_not_enabled')
     }
-    if (!body.password || !(await verifyPassword(context.env, body.password))) {
+    if (typeof body.password !== 'string' || !(await verifyPassword(context.env, body.password))) {
       return fail('Invalid password', 401, undefined, 'login_failed')
     }
-    if (!body.code || !(await verifySecondFactor(context.env, body.code))) {
+    if (typeof body.code !== 'string' || !(await verifySecondFactor(context.env, body.code))) {
       return fail('Invalid authentication code', 401, undefined, 'totp_invalid')
     }
     await disableTwoFactor(context.env)

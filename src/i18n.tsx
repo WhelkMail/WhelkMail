@@ -774,6 +774,8 @@ const en: Record<string, string> = {
   'errors.totp_already_enabled': 'Two-factor authentication is already enabled',
   'errors.totp_setup_missing': 'Start the two-factor setup first',
   'errors.totp_challenge_invalid': 'The authentication session expired. Sign in again.',
+  'errors.totp_reused':
+    'This authentication code has already been used. Wait for the next code in your authenticator.',
   'errors.attachment_invalid': 'Invalid attachment data',
   'errors.label_invalid': 'Invalid label',
   'errors.label_exists': 'A label with this name already exists',
@@ -1635,6 +1637,8 @@ const it: Record<string, string> = {
   'errors.totp_already_enabled': 'L’autenticazione a due fattori è già attiva',
   'errors.totp_setup_missing': 'Avvia prima la configurazione a due fattori',
   'errors.totp_challenge_invalid': 'Sessione di autenticazione scaduta. Accedi di nuovo.',
+  'errors.totp_reused':
+    'Questo codice di autenticazione è già stato usato. Attendi il codice successivo nell’app.',
   'errors.attachment_invalid': 'Dati allegato non validi',
   'errors.label_invalid': 'Etichetta non valida',
   'errors.label_exists': 'Esiste già un’etichetta con questo nome',
@@ -2491,6 +2495,8 @@ const ptBR: Record<string, string> = {
   'errors.totp_already_enabled': 'A autenticação em duas etapas já está ativada',
   'errors.totp_setup_missing': 'Inicie primeiro a configuração em duas etapas',
   'errors.totp_challenge_invalid': 'A sessão de autenticação expirou. Entre novamente.',
+  'errors.totp_reused':
+    'Este código de autenticação já foi usado. Aguarde o próximo código no autenticador.',
   'errors.attachment_invalid': 'Dados de anexo inválidos',
   'errors.label_invalid': 'Marcador inválido',
   'errors.label_exists': 'Já existe um marcador com este nome',

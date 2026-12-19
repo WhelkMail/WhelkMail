@@ -138,6 +138,9 @@ export async function sign(env: Env, payload: string): Promise<string> {
 }
 
 export function safeEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    return false
+  }
   const left = encoder.encode(a)
   const right = encoder.encode(b)
   if (left.length !== right.length) {
@@ -170,6 +173,13 @@ async function passwordFingerprint(env: Env): Promise<string> {
   return sign(env, `session-password:${env.APP_PASSWORD}`)
 }
 
+function isMissingFingerprintColumn(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /no such column:.*password_fingerprint|has no column named password_fingerprint/i.test(
+    message,
+  )
+}
+
 export async function createSession(env: Env, request?: Request): Promise<string> {
   const token = randomToken(32)
   const tokenHash = await sha256Hex(token)
@@ -179,20 +189,35 @@ export async function createSession(env: Env, request?: Request): Promise<string
   const ip = detected === 'unknown' ? null : detected
   const userAgent = request?.headers.get('User-Agent')?.slice(0, 300) ?? null
   const fingerprint = await passwordFingerprint(env)
-  await env.DB.prepare(
-    'INSERT INTO sessions (id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, password_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-  )
-    .bind(
-      crypto.randomUUID(),
-      tokenHash,
-      nowIso,
-      now + SESSION_TTL_SECONDS,
-      nowIso,
-      ip,
-      userAgent,
-      fingerprint,
+  const values = [
+    crypto.randomUUID(),
+    tokenHash,
+    nowIso,
+    now + SESSION_TTL_SECONDS,
+    nowIso,
+    ip,
+    userAgent,
+  ] as const
+  try {
+    await env.DB.prepare(
+      'INSERT INTO sessions (id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, password_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     )
-    .run()
+      .bind(...values, fingerprint)
+      .run()
+  } catch (error) {
+    // Migration 040 adds password_fingerprint. A deployment whose database has
+    // not run it yet must still be able to sign in (2FA would otherwise fail
+    // with an internal error right after a valid code); password rotation
+    // invalidation activates as soon as the migration is applied.
+    if (!isMissingFingerprintColumn(error)) {
+      throw error
+    }
+    await env.DB.prepare(
+      'INSERT INTO sessions (id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+      .bind(...values)
+      .run()
+  }
   await cleanupExpiredAuth(env)
   return token
 }
@@ -202,16 +227,33 @@ export async function verifySession(env: Env, token: string | null): Promise<boo
     return false
   }
   const tokenHash = await sha256Hex(token)
-  const row = await env.DB.prepare(
-    'SELECT id, expires_at, last_seen_at, password_fingerprint FROM sessions WHERE token_hash = ?',
-  )
-    .bind(tokenHash)
-    .first<{
-      id: string
-      expires_at: number
-      last_seen_at: string
-      password_fingerprint: string | null
-    }>()
+  let row: {
+    id: string
+    expires_at: number
+    last_seen_at: string
+    password_fingerprint?: string | null
+  } | null = null
+  try {
+    row = await env.DB.prepare(
+      'SELECT id, expires_at, last_seen_at, password_fingerprint FROM sessions WHERE token_hash = ?',
+    )
+      .bind(tokenHash)
+      .first<{
+        id: string
+        expires_at: number
+        last_seen_at: string
+        password_fingerprint: string | null
+      }>()
+  } catch (error) {
+    if (!isMissingFingerprintColumn(error)) {
+      throw error
+    }
+    row = await env.DB.prepare(
+      'SELECT id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?',
+    )
+      .bind(tokenHash)
+      .first<{ id: string; expires_at: number; last_seen_at: string }>()
+  }
   if (!row) {
     return false
   }
@@ -222,14 +264,17 @@ export async function verifySession(env: Env, token: string | null): Promise<boo
   }
   // APP_PASSWORD changed since this session was created: the old cookie must no
   // longer be accepted. Legacy rows without a fingerprint adopt the current one.
-  const fingerprint = await passwordFingerprint(env)
-  if (row.password_fingerprint === null) {
-    await env.DB.prepare('UPDATE sessions SET password_fingerprint = ? WHERE id = ?')
-      .bind(fingerprint, row.id)
-      .run()
-  } else if (!safeEqual(row.password_fingerprint, fingerprint)) {
-    await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
-    return false
+  // `undefined` means the column itself is missing (migration 040 pending).
+  if (row.password_fingerprint !== undefined) {
+    const fingerprint = await passwordFingerprint(env)
+    if (row.password_fingerprint === null) {
+      await env.DB.prepare('UPDATE sessions SET password_fingerprint = ? WHERE id = ?')
+        .bind(fingerprint, row.id)
+        .run()
+    } else if (!safeEqual(row.password_fingerprint, fingerprint)) {
+      await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(row.id).run()
+      return false
+    }
   }
   // Idle expiry: an unused session ends before its absolute TTL. `last_seen_at`
   // is an ISO timestamp from createSession.
@@ -316,7 +361,7 @@ export async function listSessions(env: Env, currentToken: string | null): Promi
 }
 
 export async function verifyPassword(env: Env, password: string): Promise<boolean> {
-  if (!env.APP_PASSWORD) {
+  if (typeof password !== 'string' || !env.APP_PASSWORD) {
     return false
   }
   return safeEqual(password, env.APP_PASSWORD)

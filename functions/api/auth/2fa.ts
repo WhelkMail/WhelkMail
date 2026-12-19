@@ -1,6 +1,7 @@
 import {
   checkTwoFactorChallenge,
   createSession,
+  revokeSession,
   sessionCookie,
   verifyTwoFactorChallenge,
 } from '../../_lib/crypto'
@@ -12,7 +13,11 @@ import {
   clientIp,
   recordLoginFailure,
 } from '../../_lib/rate-limit'
-import { isTwoFactorEnabled, verifySecondFactor } from '../../_lib/two-factor'
+import {
+  checkSecondFactor,
+  commitSecondFactor,
+  isTwoFactorEnabled,
+} from '../../_lib/two-factor'
 
 interface TwoFactorBody {
   challenge?: string
@@ -40,15 +45,44 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   if (!body.challenge || !(await checkTwoFactorChallenge(context.env, body.challenge))) {
     return fail('Invalid or expired challenge', 401, undefined, 'totp_challenge_invalid')
   }
-  if (!body.code || !(await verifySecondFactor(context.env, body.code))) {
+  if (typeof body.code !== 'string' || !body.code.trim()) {
     await recordLoginFailure(context.env, ip)
     return fail('Invalid authentication code', 401, undefined, 'totp_invalid')
   }
+  // Check the code first, without consuming its time-step or recovery code:
+  // if a later step fails the user can retry the same still-valid code.
+  const checked = await checkSecondFactor(context.env, body.code)
+  if (!checked.ok) {
+    await recordLoginFailure(context.env, ip)
+    if (checked.reason === 'replayed') {
+      return fail(
+        'This authentication code has already been used. Wait for the next code in your authenticator.',
+        401,
+        undefined,
+        'totp_reused',
+      )
+    }
+    return fail('Invalid authentication code', 401, undefined, 'totp_invalid')
+  }
+  // Create the session before consuming the challenge and the code. Every
+  // failure below revokes the fresh session, so a mistyped/expired challenge
+  // never burns a valid second factor.
+  const token = await createSession(context.env, context.request)
   if (!(await verifyTwoFactorChallenge(context.env, body.challenge))) {
+    await revokeSession(context.env, token)
     return fail('Invalid or expired challenge', 401, undefined, 'totp_challenge_invalid')
   }
+  if (!(await commitSecondFactor(context.env, checked.proof))) {
+    await revokeSession(context.env, token)
+    await recordLoginFailure(context.env, ip)
+    return fail(
+      'This authentication code has already been used. Wait for the next code in your authenticator.',
+      401,
+      undefined,
+      'totp_reused',
+    )
+  }
   await clearLoginFailures(context.env, ip)
-  const token = await createSession(context.env, context.request)
   return json({ ok: true }, 200, {
     'Set-Cookie': sessionCookie(token, isSecure(context.request)),
   })

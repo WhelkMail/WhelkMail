@@ -71,6 +71,9 @@ export async function matchTotpCounter(
   code: string,
   window = 1,
 ): Promise<number | null> {
+  if (typeof code !== 'string') {
+    return null
+  }
   const normalized = code.replace(/\s+/g, '')
   if (!/^\d{6}$/.test(normalized)) {
     return null
@@ -114,7 +117,7 @@ export function generateRecoveryCodes(count = 10): string[] {
 }
 
 export function normalizeRecoveryCode(code: string): string {
-  return code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
+  return typeof code === 'string' ? code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase() : ''
 }
 
 export async function hashRecoveryCode(code: string): Promise<string> {

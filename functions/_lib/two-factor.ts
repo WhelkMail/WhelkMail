@@ -93,75 +93,66 @@ export async function disableTwoFactor(env: Env): Promise<void> {
  * Verify a TOTP code once. The last accepted time-step is stored, so the same
  * six digits cannot be replayed during their validity window.
  */
-async function verifyTotpOnce(env: Env, secret: string, code: string): Promise<boolean> {
+export type SecondFactorProof =
+  | { kind: 'totp'; counter: number }
+  | { kind: 'recovery'; raw: string; nextRaw: string }
+
+export type SecondFactorCheck =
+  | { ok: true; proof: SecondFactorProof }
+  | { ok: false; reason: 'invalid' | 'replayed' }
+
+async function checkTotp(
+  env: Env,
+  secret: string,
+  code: string,
+): Promise<{ status: 'ok'; counter: number } | { status: 'replayed' | 'invalid' }> {
   const counter = await matchTotpCounter(secret, code)
   if (counter === null) {
-    return false
+    return { status: 'invalid' }
   }
   const stored = await getSetting(env, KEY_LAST_COUNTER)
   const last = stored === null ? null : Number(stored)
   if (last !== null && Number.isFinite(last) && counter <= last) {
-    return false
+    return { status: 'replayed' }
   }
-  // Monotonic upsert: only advance, never move the counter backwards.
-  const result = await env.DB.prepare(
-    `INSERT INTO app_settings (key, value) VALUES (?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value
-       WHERE CAST(app_settings.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
-  )
-    .bind(KEY_LAST_COUNTER, String(counter))
-    .run()
-  if (changesOf(result) === 1) {
-    return true
+  return { status: 'ok', counter }
+}
+
+async function checkRecovery(
+  env: Env,
+  code: string,
+): Promise<{ raw: string; nextRaw: string } | null> {
+  const raw = await getSetting(env, KEY_RECOVERY)
+  if (!raw) {
+    return null
   }
-  // Lost a race to another request; accept only if the stored step is still older.
-  const fresh = await getSetting(env, KEY_LAST_COUNTER)
-  const freshLast = fresh === null ? null : Number(fresh)
-  return freshLast === null || !Number.isFinite(freshLast) || counter > freshLast
+  let hashes: string[]
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    hashes = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : []
+  } catch {
+    return null
+  }
+  const index = await matchRecoveryCode(code, hashes)
+  if (index < 0) {
+    return null
+  }
+  hashes.splice(index, 1)
+  return { raw, nextRaw: JSON.stringify(hashes) }
 }
 
 /**
- * Consume one recovery code atomically.
+ * Validate a second factor without consuming it.
  *
- * The hashes live in a JSON value, so the update is conditional on the value
- * that was read: a concurrent request that consumed the same code first makes
- * the update affect zero rows, and the loop retries against the new list.
+ * The counter / recovery code is only committed once the challenge and session
+ * have been created, so a failure in a later step does not burn a valid code
+ * and leave the user stuck on "invalid code" for the rest of its window.
  */
-async function consumeRecoveryCode(env: Env, code: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const raw = await getSetting(env, KEY_RECOVERY)
-    if (!raw) {
-      return false
-    }
-    let hashes: string[]
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      hashes = Array.isArray(parsed)
-        ? parsed.filter((item): item is string => typeof item === 'string')
-        : []
-    } catch {
-      return false
-    }
-    const index = await matchRecoveryCode(code, hashes)
-    if (index < 0) {
-      return false
-    }
-    hashes.splice(index, 1)
-    const result = await env.DB.prepare(
-      'UPDATE app_settings SET value = ? WHERE key = ? AND value = ?',
-    )
-      .bind(JSON.stringify(hashes), KEY_RECOVERY, raw)
-      .run()
-    if (changesOf(result) === 1) {
-      return true
-    }
-  }
-  return false
-}
-
-export async function verifySecondFactor(env: Env, code: string): Promise<boolean> {
-  if (!(await isTwoFactorEnabled(env))) {
-    return false
+export async function checkSecondFactor(env: Env, code: string): Promise<SecondFactorCheck> {
+  if (!(await isTwoFactorEnabled(env)) || typeof code !== 'string') {
+    return { ok: false, reason: 'invalid' }
   }
   let secret: string | null = null
   try {
@@ -171,8 +162,51 @@ export async function verifySecondFactor(env: Env, code: string): Promise<boolea
     // recovery codes must still work, so fall through instead of throwing.
     secret = null
   }
-  if (secret && (await verifyTotpOnce(env, secret, code))) {
-    return true
+  if (secret) {
+    const result = await checkTotp(env, secret, code)
+    if (result.status === 'ok') {
+      return { ok: true, proof: { kind: 'totp', counter: result.counter } }
+    }
+    if (result.status === 'replayed') {
+      // A six-digit code that matches the secret but was already accepted is a
+      // replay, not a typo: tell the user to wait for the next code.
+      return { ok: false, reason: 'replayed' }
+    }
   }
-  return consumeRecoveryCode(env, code)
+  const recovery = await checkRecovery(env, code)
+  if (recovery) {
+    return { ok: true, proof: { kind: 'recovery', ...recovery } }
+  }
+  return { ok: false, reason: 'invalid' }
+}
+
+/**
+ * Atomically consume a previously checked second factor. Returns false when a
+ * concurrent request consumed the same time-step or recovery code first.
+ */
+export async function commitSecondFactor(env: Env, proof: SecondFactorProof): Promise<boolean> {
+  if (proof.kind === 'totp') {
+    const result = await env.DB.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(app_settings.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
+    )
+      .bind(KEY_LAST_COUNTER, String(proof.counter))
+      .run()
+    return changesOf(result) === 1
+  }
+  const result = await env.DB.prepare(
+    'UPDATE app_settings SET value = ? WHERE key = ? AND value = ?',
+  )
+    .bind(proof.nextRaw, KEY_RECOVERY, proof.raw)
+    .run()
+  return changesOf(result) === 1
+}
+
+export async function verifySecondFactor(env: Env, code: string): Promise<boolean> {
+  const check = await checkSecondFactor(env, code)
+  if (!check.ok) {
+    return false
+  }
+  return commitSecondFactor(env, check.proof)
 }

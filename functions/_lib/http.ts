@@ -85,6 +85,15 @@ export function responseForError(error: unknown): Response | null {
   if (error instanceof HttpError) {
     return fail(error.message, error.status)
   }
+  const errorMessage = error instanceof Error ? error.message : ''
+  if (/no such (table|column)/i.test(errorMessage)) {
+    return fail(
+      'Database schema is outdated',
+      503,
+      'Run npm run db:migrate:remote (or npm run db:migrate:local) to update the database schema.',
+      'schema_outdated',
+    )
+  }
   if (
     error &&
     typeof error === 'object' &&
