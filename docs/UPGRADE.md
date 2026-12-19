@@ -70,3 +70,15 @@ guide is what the in-app notice links to when a newer release exists.
 
 Releases and their notes are listed at
 [github.com/WhelkMail/WhelkMail/releases](https://github.com/WhelkMail/WhelkMail/releases).
+
+## Legacy relay drafts and IMAP references
+
+Older releases could store a relay draft whose `messages.message_id` no longer
+matched the copy appended to the IMAP mailbox (a modified draft received a new
+Message-ID while the row kept the old one). Those copies cannot be verified by
+Message-ID when their legacy IMAP pointer is repaired. WhelkMail deliberately
+leaves such a pointer unchanged and refuses the operation instead of risking a
+wrong message: the draft remains visible in WhelkMail, but the old mailbox copy
+may need to be opened directly in the provider, and saving the draft again
+creates a fresh, verifiable copy. New and subsequently saved drafts update the
+Message-ID together with the pointer and are repaired normally.
