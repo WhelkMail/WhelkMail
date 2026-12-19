@@ -36,6 +36,41 @@ function callThreads(query: string): Promise<Response> {
 }
 
 describe('thread pagination', () => {
+  it('hides the mirrored copy of a relay sent message with json_each exclusion', async () => {
+    const now = new Date().toISOString()
+    database
+      .prepare(
+        "INSERT INTO accounts (id, email, display_name, kind, created_at) VALUES ('relay', 'alias@example.com', 'Alias', 'relay', ?)",
+      )
+      .bind(now)
+      .executeSync()
+    const mirrorId = imapMessageId('acc', 'sent', 5, 1)
+    database
+      .prepare(
+        `INSERT INTO imap_messages
+          (id, account_id, folder, uid, uid_validity, stable_key, thread_key, from_email, to_json, subject, sent_at, created_at, updated_at)
+         VALUES (?, 'acc', 'sent', 5, 1, 'key-5', 'thread-5', 'me@example.com', '[]', 'Sent copy', ?, ?, ?)`,
+      )
+      .bind(mirrorId, now, now, now)
+      .executeSync()
+    database
+      .prepare(
+        `INSERT INTO messages
+          (id, account_id, folder, thread_key, from_email, to_json, subject, sent_at, storage_driver, storage_key, status, created_at)
+         VALUES ('relay-msg', 'relay', 'sent', 'r_thread-5', 'alias@example.com', '[]', 'Sent copy', ?, 'imap', 'imap:acc:Sent%20Mail:5:1', 'sent', ?)`,
+      )
+      .bind(now, now)
+      .executeSync()
+
+    const response = await callThreads('accountId=all&folder=sent&limit=50')
+    const body = (await response.json()) as {
+      threads: { threadKey: string; latest: { id: string; accountId: string } }[]
+    }
+    expect(body.threads).toHaveLength(1)
+    expect(body.threads[0].latest.id).toBe('r_relay-msg')
+    expect(body.threads[0].latest.accountId).toBe('relay')
+  })
+
   it('returns a next cursor when a folder has exactly 51 conversations', async () => {
     const now = Date.now()
     const insert = database.prepare(

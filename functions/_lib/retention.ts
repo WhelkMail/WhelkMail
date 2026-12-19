@@ -67,7 +67,7 @@ export async function pruneMirroredMetadata(
     try {
       const result = await env.DB.prepare(
         `SELECT id, account_id, folder FROM imap_messages
-         WHERE folder <> 'draft' AND sent_at < ?
+         WHERE folder <> 'draft' AND restored_from_archive = 0 AND sent_at < ?
          ORDER BY sent_at ASC LIMIT ?`,
       )
         .bind(cutoff, batchLimit)
@@ -237,13 +237,30 @@ export async function recordRetentionRun(
  * Forget the sync cursors of an IMAP account so the next sync walks the mailbox
  * again and re-ingests the metadata that retention removed.
  *
- * Mirror rows are left in place: the rescan upserts what is still there and
- * recreates what retention pruned. Label assignments were deleted with the
- * pruned rows and cannot be recovered this way.
+ * The `imap_sync` rows are updated in place instead of deleted: their
+ * `uid_validity` is what lets the next sync notice that the provider recreated
+ * the folder and reset the old mirror before inserting new ids (otherwise the
+ * unique account/folder/UID index would collide with stale rows). Mirror rows
+ * are left in place and upserted again by the rescan.
  */
 export async function resetMirrorCursors(env: Env, accountId: string): Promise<number> {
-  const result = await env.DB.prepare('DELETE FROM imap_sync WHERE account_id = ?')
-    .bind(accountId)
+  const now = new Date().toISOString()
+  const result = await env.DB.prepare(
+    `UPDATE imap_sync
+        SET max_uid = 0,
+            min_uid = 0,
+            backfill_done = 0,
+            notified_uid = 0,
+            automation_ready = 0,
+            status = 'idle',
+            error = NULL,
+            retention_pruned = 0,
+            retention_cutoff = NULL,
+            last_synced_at = NULL,
+            updated_at = ?
+      WHERE account_id = ?`,
+  )
+    .bind(now, accountId)
     .run()
   return result.meta?.changes ?? 0
 }

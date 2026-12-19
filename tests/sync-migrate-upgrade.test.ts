@@ -25,6 +25,7 @@ function openV180Database(): SqliteDatabase {
     ['imap_messages', 'restored_from_archive'],
     ['archived_messages', 'restored_rfc_message_id'],
     ['archived_messages', 'restored_at'],
+    ['archived_messages', 'restore_started_at'],
   ]) {
     db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
   }

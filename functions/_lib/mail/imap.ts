@@ -230,19 +230,23 @@ interface AppendBaseline {
   uidNext: number
 }
 
-function headerMessageId(message: Uint8Array): string | null {
-  const head = new TextDecoder().decode(
-    message.subarray(0, Math.min(message.byteLength, 64 * 1024)),
-  )
-  const separator = head.search(/\r?\n\r?\n/)
-  const headers = separator >= 0 ? head.slice(0, separator) : head
+function messageIdFromHeaders(headers: string): string | null {
   const unfolded = headers.replace(/\r?\n[ \t]+/g, ' ')
   const match = unfolded.match(/^message-id:\s*(.+)$/im)
   const value = match?.[1]?.trim()
   if (!value) {
     return null
   }
-  return value.replace(/^<|>$/g, '')
+  return value.replace(/^<|>$/g, '').trim()
+}
+
+function headerMessageId(message: Uint8Array): string | null {
+  const head = new TextDecoder().decode(
+    message.subarray(0, Math.min(message.byteLength, 64 * 1024)),
+  )
+  const separator = head.search(/\r?\n\r?\n/)
+  const headers = separator >= 0 ? head.slice(0, separator) : head
+  return messageIdFromHeaders(headers)
 }
 
 /**
@@ -318,20 +322,39 @@ export async function resolveAppendedUid(
       'APPEND succeeded, but the appended message has no Message-ID to identify it',
     )
   }
-  const matches = (await connection.searchHeader('Message-ID', messageId)).filter(
+  const candidates = (await connection.searchHeader('Message-ID', messageId)).filter(
     (uid) => uid >= baseline.uidNext,
   )
-  if (matches.length === 0) {
+  if (candidates.length === 0) {
     throw new AppendIdentificationError(
       'APPEND succeeded, but the server did not return APPENDUID and the appended message could not be found by Message-ID',
     )
   }
-  if (matches.length > 1) {
+  // IMAP SEARCH HEADER is a substring match: fetch the candidates' headers and
+  // require the exact Message-ID value, not just one that contains it.
+  let headers: ImapHeader[]
+  try {
+    headers = await connection.fetchHeaders(candidates)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
     throw new AppendIdentificationError(
-      'APPEND succeeded, but the server did not return APPENDUID and multiple messages match the appended Message-ID',
+      `APPEND succeeded, but the headers of the Message-ID candidates could not be read (${detail})`,
     )
   }
-  return { uid: matches[0], uidValidity: baseline.uidValidity }
+  const exact = headers.filter(
+    (header) => messageIdFromHeaders(header.header) === messageId,
+  )
+  if (exact.length === 0) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but no candidate message has the exact Message-ID that was appended',
+    )
+  }
+  if (exact.length > 1) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but multiple messages have the exact appended Message-ID',
+    )
+  }
+  return { uid: exact[0].uid, uidValidity: baseline.uidValidity }
 }
 
 async function finalizeAppend(

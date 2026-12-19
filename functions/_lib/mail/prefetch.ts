@@ -7,9 +7,19 @@ import {
 } from '../body-cache'
 import type { AccountRow } from '../db'
 import type { Env } from '../env'
-import { resolveFolderName, selectVerified, withImap } from './imap'
+import { resolveFolderName, withImap } from './imap'
 import { parseImapMessageId } from './ids'
 import { resolveMirrorUidValidities, validityKey } from './validity'
+
+export function validPrefetchCandidates<T extends { uidValidity: number }>(
+  candidates: T[],
+  currentValidity: number | null,
+): T[] {
+  if (currentValidity === null) {
+    return []
+  }
+  return candidates.filter((item) => item.uidValidity === currentValidity)
+}
 
 export async function prefetchMessageBodies(
   env: Env,
@@ -79,9 +89,16 @@ export async function prefetchMessageBodies(
   }
   await withImap(env, account, async (connection) => {
     const target = await resolveFolderName(env, connection, account, folder)
-    await selectVerified(connection, target, toFetch[0]?.uidValidity ?? null)
-    const bodies = await connection.fetchFullMany(toFetch.map((item) => item.uid))
-    for (const item of toFetch) {
+    const details = await connection.selectWithDetails(target)
+    // Every candidate must belong to the folder generation currently selected:
+    // a mixed batch with an older UIDVALIDITY could fetch a different message
+    // that now owns the same UID and cache it under the old id.
+    const valid = validPrefetchCandidates(toFetch, details.uidValidity)
+    if (valid.length === 0) {
+      return
+    }
+    const bodies = await connection.fetchFullMany(valid.map((item) => item.uid))
+    for (const item of valid) {
       const bytes = bodies.get(item.uid)
       if (bytes) {
         await putCachedBody(

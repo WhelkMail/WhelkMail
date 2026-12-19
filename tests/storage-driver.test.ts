@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountRow } from '../functions/_lib/db'
-import { idExclusionClause } from '../functions/_lib/db'
+import { idExclusion } from '../functions/_lib/db'
 import { ARCHIVE_UPDATE_SQL, archiveUpdateStatement } from '../functions/_lib/mail/archive-update'
 import type { Env } from '../functions/_lib/env'
 import {
@@ -91,30 +91,30 @@ describe('copyObjectKey', () => {
   })
 })
 
-describe('idExclusionClause', () => {
-  it('inlines ids without binding parameters (D1 caps them at 100)', () => {
-    const clause = idExclusionClause('id', ['i_acct.ZHJhZnQ.7', 'i_acct2.ZGVSYWZ0.9'])
-    expect(clause).toBe(" AND id NOT IN ('i_acct.ZHJhZnQ.7', 'i_acct2.ZGVSYWZ0.9')")
-  })
-
-  it('drops anything that is not a mirror id', () => {
-    const clause = idExclusionClause('id', [
-      "i_acct.ZHJhZnQ.1' OR 1=1 --",
-      'sent/abc.eml',
-      'imap:acct:Sent:3',
-      'i_acct.ZHJhZnQ.1',
+describe('idExclusion', () => {
+  it('filters mirror ids and returns a json_each clause with one parameter', () => {
+    const result = idExclusion('id', ['i_acct.ZHJhZnQ.7', 'i_acct2.ZGVSYWZ0.9'])
+    expect(result.clause).toBe(' AND id NOT IN (SELECT value FROM json_each(?))')
+    expect(JSON.parse(result.params[0])).toEqual([
+      'i_acct.ZHJhZnQ.7',
+      'i_acct2.ZGVSYWZ0.9',
     ])
-    expect(clause).toBe(" AND id NOT IN ('i_acct.ZHJhZnQ.1')")
   })
 
-  it('returns an empty clause when there is nothing to hide', () => {
-    expect(idExclusionClause('id', [])).toBe('')
-    expect(idExclusionClause('id', ['drafts/x.eml'])).toBe('')
+  it('drops ids that are not mirror message ids', () => {
+    const result = idExclusion('m.id', ['r_abc', 'imap:acc:Sent:1', 'i_a.b.1'])
+    expect(JSON.parse(result.params[0])).toEqual(['i_a.b.1'])
   })
 
-  it('caps the list so the statement stays reasonable', () => {
-    const ids = Array.from({ length: 620 }, (_, index) => `i_acct.ZHJhZnQ.${index + 1}`)
-    expect(idExclusionClause('id', ids, 500).split(',').length).toBe(500)
+  it('returns an empty clause when there is nothing to exclude', () => {
+    expect(idExclusion('id', [])).toEqual({ clause: '', params: [] })
+    expect(idExclusion('id', ['drafts/x.eml'])).toEqual({ clause: '', params: [] })
+  })
+
+  it('does not truncate exclusions at 500', () => {
+    const ids = Array.from({ length: 501 }, (_, index) => `i_acct.ZHJhZnQ.${index + 1}`)
+    const result = idExclusion('id', ids)
+    expect(JSON.parse(result.params[0])).toHaveLength(501)
   })
 })
 

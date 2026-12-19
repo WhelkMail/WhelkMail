@@ -7,6 +7,7 @@ import { resolveMirrorUidValidities, validityKey } from '../functions/_lib/mail/
 import { pointerMirrorId, resolvePointerValidity } from '../functions/_lib/mail/relay-target'
 import { UidValidityUnverifiedError } from '../functions/_lib/mail/errors'
 import { responseForError } from '../functions/_lib/http'
+import { validPrefetchCandidates } from '../functions/_lib/mail/prefetch'
 
 let database: SqliteDatabase
 let env: Env
@@ -52,8 +53,19 @@ describe('legacy UIDVALIDITY resolution', () => {
     expect(resolved.has(validityKey('acc', 'draft', 99))).toBe(false)
   })
 
-  it('resolves a legacy pointer from the mirror and fails closed when it cannot', async () => {
-    const mirrorId = insertMirror('sent', 9, 44)
+  it('does not attach a stale legacy reference to a new folder generation', async () => {
+    // The old legacy row (validity 77) is gone after a folder reset; only the
+    // new four-part row for the same UID and a new UIDVALIDITY remains.
+    insertMirror('inbox', 5, 99)
+
+    const resolved = await resolveMirrorUidValidities(env, [
+      { accountId: 'acc', folder: 'inbox', uid: 5 },
+    ])
+    expect(resolved.has(validityKey('acc', 'inbox', 5))).toBe(false)
+  })
+
+  it('resolves a legacy pointer only while its exact legacy mirror row exists', async () => {
+    const mirrorId = insertMirror('sent', 9, 44, imapMessageId('acc', 'sent', 9))
     const legacyPointer = { accountId: 'acc', folder: 'Sent Mail', uid: 9 }
 
     await expect(resolvePointerValidity(env, legacyPointer, 'sent')).resolves.toBe(44)
@@ -64,6 +76,25 @@ describe('legacy UIDVALIDITY resolution', () => {
       UidValidityUnverifiedError,
     )
     expect(await pointerMirrorId(env, missing, 'sent')).toBeNull()
+
+    // A migrated (four-part) row with the same UID must not satisfy a pointer
+    // that has no UIDVALIDITY of its own.
+    insertMirror('sent', 11, 88)
+    const migrated = { accountId: 'acc', folder: 'Sent Mail', uid: 11 }
+    await expect(resolvePointerValidity(env, migrated, 'sent')).rejects.toBeInstanceOf(
+      UidValidityUnverifiedError,
+    )
+    expect(await pointerMirrorId(env, migrated, 'sent')).toBeNull()
+  })
+
+  it('filters prefetch candidates to the currently selected folder generation', () => {
+    const candidates = [
+      { id: 'a', uidValidity: 7 },
+      { id: 'b', uidValidity: 9 },
+      { id: 'c', uidValidity: 7 },
+    ]
+    expect(validPrefetchCandidates(candidates, 9)).toEqual([{ id: 'b', uidValidity: 9 }])
+    expect(validPrefetchCandidates(candidates, null)).toEqual([])
   })
 
   it('maps unverified identity and unidentified append errors to clear responses', async () => {

@@ -51,7 +51,10 @@ describe('relay mirror ids', () => {
     const ids = await relaySentMirrorIds(env)
 
     expect(ids).toHaveLength(506)
-    expect(ids).toContain(imapMessageId('acc', 'sent', 9, 44))
+    // The legacy pointer must not be attached to the new four-part row that now
+    // owns the same UID after a folder generation change.
+    expect(ids).toContain(imapMessageId('acc', 'sent', 9))
+    expect(ids).not.toContain(imapMessageId('acc', 'sent', 9, 44))
     expect(ids).toContain(imapMessageId('acc', 'sent', 10))
     expect(ids).toContain(imapMessageId('acc', 'sent', 11, 55))
     expect(ids).toContain(imapMessageId('acc', 'sent', 1502))

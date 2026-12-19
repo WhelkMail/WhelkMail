@@ -1,6 +1,7 @@
 import type { Folder } from '../../../shared/types'
 import type { Env } from '../env'
 import { isSchemaError } from '../schema'
+import { imapMessageId } from './ids'
 
 export interface ValidityRequest {
   accountId: string
@@ -13,44 +14,50 @@ export function validityKey(accountId: string, folder: Folder, uid: number): str
 }
 
 /**
- * Resolve the stored UIDVALIDITY of mirror rows for legacy references.
+ * Resolve the historical UIDVALIDITY of a legacy reference.
  *
- * Grouped by account/folder so each group is one `json_each` query instead of
- * one query per message. Unresolved entries are simply absent from the map,
- * which lets the caller reject them instead of operating on a guessed UID.
+ * A legacy reference (an id/pointer without UIDVALIDITY) only proves which
+ * message it names while the mirror row written for that same legacy id still
+ * exists. Looking up by account/folder/UID alone would attach a stale
+ * reference to a new message that reused the UID after the provider recreated
+ * the folder. If the legacy row is gone (migrated or wiped by a reset), the
+ * reference cannot be verified and is left unresolved so the caller rejects it.
  */
 export async function resolveMirrorUidValidities(
   env: Env,
   requests: ValidityRequest[],
 ): Promise<Map<string, number>> {
   const resolved = new Map<string, number>()
-  const groups = new Map<string, { accountId: string; folder: Folder; uids: Set<number> }>()
+  const keyByLegacyId = new Map<string, string>()
   for (const request of requests) {
     if (!Number.isInteger(request.uid) || request.uid <= 0) {
       continue
     }
-    const groupKey = `${request.accountId}|${request.folder}`
-    const group = groups.get(groupKey) ?? {
-      accountId: request.accountId,
-      folder: request.folder,
-      uids: new Set<number>(),
-    }
-    group.uids.add(request.uid)
-    groups.set(groupKey, group)
+    const legacyId = imapMessageId(request.accountId, request.folder, request.uid)
+    keyByLegacyId.set(
+      legacyId,
+      validityKey(request.accountId, request.folder, request.uid),
+    )
   }
-  for (const group of groups.values()) {
+  const legacyIds = [...keyByLegacyId.keys()]
+  for (let index = 0; index < legacyIds.length; index += 500) {
+    const chunk = legacyIds.slice(index, index + 500)
     try {
       const rows = await env.DB.prepare(
-        `SELECT uid, uid_validity FROM imap_messages
-          WHERE account_id = ? AND folder = ?
-            AND uid IN (SELECT value FROM json_each(?))
+        `SELECT id, uid_validity FROM imap_messages
+          WHERE id IN (SELECT value FROM json_each(?))
             AND uid_validity IS NOT NULL`,
       )
-        .bind(group.accountId, group.folder, JSON.stringify([...group.uids]))
-        .all<{ uid: number; uid_validity: number }>()
+        .bind(JSON.stringify(chunk))
+        .all<{ id: string; uid_validity: number }>()
       for (const row of rows.results) {
-        if (Number.isInteger(row.uid_validity) && row.uid_validity > 0) {
-          resolved.set(validityKey(group.accountId, group.folder, row.uid), row.uid_validity)
+        const key = keyByLegacyId.get(row.id)
+        if (
+          key &&
+          Number.isInteger(row.uid_validity) &&
+          row.uid_validity > 0
+        ) {
+          resolved.set(key, row.uid_validity)
         }
       }
     } catch (error) {

@@ -2,7 +2,7 @@ import type { Folder, MailThread, MessageSummary } from '../../../shared/types'
 import { isFolderKey } from '../../../shared/folders'
 import {
   getAccountRow,
-  idExclusionClause,
+  idExclusion,
   listAccountRows,
   relayMessageSummary,
   type AccountRow,
@@ -71,7 +71,7 @@ async function draftThreads(
 ): Promise<{ groups: GroupRow[]; threads: Map<string, ThreadRows> }> {
   const groups: GroupRow[] = []
   const threads = new Map<string, ThreadRows>()
-  const exclusion = idExclusionClause('id', hiddenMirrorIds)
+  const exclusion = idExclusion('id', hiddenMirrorIds)
   const cursor = before ? ' AND (sent_at < ? OR (sent_at = ? AND id < ?))' : ''
   const cursorParams = before ? [before.date, before.date, before.id] : []
   // One extra row per source: the caller only returns a next cursor when it can
@@ -80,10 +80,10 @@ async function draftThreads(
   const [imapRows, relayRows] = await Promise.all([
     env.DB.prepare(
       `SELECT * FROM imap_messages
-       WHERE account_id = ? AND folder = 'draft'${exclusion}${cursor}
+       WHERE account_id = ? AND folder = 'draft'${exclusion.clause}${cursor}
        ORDER BY sent_at DESC, id DESC LIMIT ?`,
     )
-      .bind(account.id, ...cursorParams, fetchLimit)
+      .bind(account.id, ...exclusion.params, ...cursorParams, fetchLimit)
       .all<ImapMessageRow>(),
     env.DB.prepare(
       `SELECT * FROM messages
@@ -146,12 +146,13 @@ async function accountThreads(
   // they are ordered; counts and participants come from the whole thread below.
   // A sent copy mirrored from a relay account is hidden here as well, so the
   // conversation does not count the same message twice.
+  const imapExclusion = idExclusion('m.id', hiddenMirrorIds)
+  const plainImapExclusion = idExclusion('id', hiddenMirrorIds)
   const imapWhere =
     (scope.kind === 'folder'
       ? 'm.account_id = ? AND m.folder = ?'
       : 'm.account_id = ? AND m.id IN (SELECT message_id FROM message_labels WHERE label_id = ?)') +
-    idExclusionClause('m.id', hiddenMirrorIds)
-  const plainImapExclusion = idExclusionClause('id', hiddenMirrorIds)
+    imapExclusion.clause
   const imapParams: string[] = [
     account.id,
     scope.kind === 'folder' ? scope.folder : scope.labelId,
@@ -178,7 +179,12 @@ async function accountThreads(
   const fetchLimit = limit + 1
   const [imapRows, relayRows] = await Promise.all([
     env.DB.prepare(imapSql)
-      .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), fetchLimit)
+      .bind(
+        ...imapParams,
+        ...imapExclusion.params,
+        ...(before ? [before.date, before.date, before.id] : []),
+        fetchLimit,
+      )
       .all<GroupRow>(),
     env.DB.prepare(relaySql)
       .bind(...imapParams, ...(before ? [before.date, before.date, before.id] : []), fetchLimit)
@@ -206,10 +212,10 @@ async function accountThreads(
       `SELECT * FROM (
          SELECT *, ROW_NUMBER() OVER (PARTITION BY ${imapKey} ORDER BY sent_at DESC) AS rn
          FROM imap_messages
-         WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion}
+         WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion.clause}
        ) WHERE rn <= ? ORDER BY sent_at ASC`,
     )
-      .bind(account.id, keysJson, PER_THREAD)
+      .bind(account.id, keysJson, ...plainImapExclusion.params, PER_THREAD)
       .all<ImapMessageRow & { rn: number }>(),
     env.DB.prepare(
       `SELECT * FROM (
@@ -223,10 +229,10 @@ async function accountThreads(
     env.DB.prepare(
       `SELECT ${imapKey} AS key, COUNT(*) AS total, COALESCE(SUM(unread), 0) AS unread
        FROM imap_messages
-       WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion}
+       WHERE account_id = ? AND folder <> 'draft' AND ${imapKey} IN (SELECT value FROM json_each(?))${plainImapExclusion.clause}
        GROUP BY key`,
     )
-      .bind(account.id, keysJson)
+      .bind(account.id, keysJson, ...plainImapExclusion.params)
       .all<{ key: string; total: number; unread: number }>(),
     env.DB.prepare(
       `SELECT ${relayKey} AS key, COUNT(*) AS total, 0 AS unread

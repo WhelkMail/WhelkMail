@@ -1,6 +1,6 @@
 import type { Folder, MessageSummary } from '../../../shared/types'
 import { isFolderKey } from '../../../shared/folders'
-import { idExclusionClause } from '../../_lib/db'
+import { idExclusion } from '../../_lib/db'
 import {
   getAccountRow,
   listAccountRows,
@@ -183,7 +183,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     ...(includeSentCopies ? await relaySentMirrorIds(context.env) : []),
     ...(includeDraftCopies ? await relayDraftMirrorIds(context.env) : []),
   ]
-  const exclusion = idExclusionClause('m.id', hiddenMirrorIds)
+  const exclusion = idExclusion('m.id', hiddenMirrorIds)
   const fetchLimit = limit + 1
 
   const addHit = (account: AccountRow, row: GroupedRow & { id?: string; thread_key?: string | null }, summary: MessageSummary): void => {
@@ -218,6 +218,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
         ...Array<string>(fields).fill(needle),
         accountIdsJson,
         ...(folder ? [folder] : []),
+        ...exclusion.params,
         ...imapCursorParams,
         fetchLimit,
       ]
@@ -226,7 +227,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
           withSearchText,
           folder,
           before,
-          exclusion,
+          exclusion: exclusion.clause,
         }),
       )
         .bind(...params)

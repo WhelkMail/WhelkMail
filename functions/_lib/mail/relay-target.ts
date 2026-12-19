@@ -104,10 +104,12 @@ export async function pointerMirrorId(
     return imapMessageId(pointer.accountId, folder, pointer.uid, pointer.uidValidity)
   }
   try {
-    const row = await env.DB.prepare(
-      'SELECT id FROM imap_messages WHERE account_id = ? AND folder = ? AND uid = ?',
-    )
-      .bind(pointer.accountId, folder, pointer.uid)
+    // Only the exact legacy row proves the pointer's generation. A 4-part row
+    // with the same UID may belong to a new folder generation and must not be
+    // bound to a pointer that has no UIDVALIDITY.
+    const legacyId = imapMessageId(pointer.accountId, folder, pointer.uid)
+    const row = await env.DB.prepare('SELECT id FROM imap_messages WHERE id = ?')
+      .bind(legacyId)
       .first<{ id: string }>()
     return row?.id ?? null
   } catch (error) {
@@ -163,51 +165,18 @@ async function relayMirrorIds(env: Env, folder: 'sent' | 'draft'): Promise<strin
   }
 
   const ids: string[] = []
-  for (let index = 0; index < pointers.length; index += 500) {
-    const chunk = pointers.slice(index, index + 500)
-    const legacy = chunk.filter(
-      (pointer) =>
-        !(
-          typeof pointer.uidValidity === 'number' &&
-          Number.isInteger(pointer.uidValidity) &&
-          pointer.uidValidity > 0
-        ),
-    )
-    const mirrorByKey = new Map<string, string>()
-    if (legacy.length > 0) {
-      const accountIds = [...new Set(legacy.map((pointer) => pointer.accountId))]
-      const uids = [...new Set(legacy.map((pointer) => pointer.uid))]
-      try {
-        const rows = await env.DB.prepare(
-          `SELECT id, account_id, uid FROM imap_messages
-            WHERE folder = ?
-              AND account_id IN (SELECT value FROM json_each(?))
-              AND uid IN (SELECT value FROM json_each(?))`,
-        )
-          .bind(folder, JSON.stringify(accountIds), JSON.stringify(uids))
-          .all<{ id: string; account_id: string; uid: number }>()
-        for (const row of rows.results) {
-          mirrorByKey.set(`${row.account_id}|${row.uid}`, row.id)
-        }
-      } catch (error) {
-        if (!isSchemaError(error)) {
-          throw error
-        }
-      }
-    }
-    for (const pointer of chunk) {
-      if (
-        typeof pointer.uidValidity === 'number' &&
-        Number.isInteger(pointer.uidValidity) &&
-        pointer.uidValidity > 0
-      ) {
-        ids.push(imapMessageId(pointer.accountId, folder, pointer.uid, pointer.uidValidity))
-      } else {
-        ids.push(
-          mirrorByKey.get(`${pointer.accountId}|${pointer.uid}`) ??
-            imapMessageId(pointer.accountId, folder, pointer.uid),
-        )
-      }
+  for (const pointer of pointers) {
+    if (
+      typeof pointer.uidValidity === 'number' &&
+      Number.isInteger(pointer.uidValidity) &&
+      pointer.uidValidity > 0
+    ) {
+      ids.push(imapMessageId(pointer.accountId, folder, pointer.uid, pointer.uidValidity))
+    } else {
+      // A legacy pointer can only be matched by its exact legacy mirror id; if
+      // the mirror row was migrated to a four-part id, the reference cannot be
+      // proven to belong to that generation and is not used to hide anything.
+      ids.push(imapMessageId(pointer.accountId, folder, pointer.uid))
     }
   }
   return ids

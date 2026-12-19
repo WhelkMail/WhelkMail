@@ -831,6 +831,10 @@ const en: Record<string, string> = {
     'This message reference cannot be verified because its UIDVALIDITY is missing. Run a new sync before retrying.',
   'errors.append_uid_unknown':
     'The message was appended to the mailbox, but its UID could not be identified safely. Run a sync before retrying.',
+  'errors.archive_restore_unknown':
+    'The restore may have reached the mailbox, but the outcome is unknown. Wait for the next sync before retrying.',
+  'errors.archive_restore_in_progress':
+    'A restore of this message is already in progress.',
   'errors.invalid_request': 'Invalid request',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Other / generic IMAP',
@@ -1698,6 +1702,10 @@ const it: Record<string, string> = {
     'Questo riferimento al messaggio non può essere verificato perché manca la UIDVALIDITY. Esegui una nuova sincronizzazione prima di riprovare.',
   'errors.append_uid_unknown':
     'Il messaggio è stato aggiunto alla casella, ma il suo UID non è stato identificato in modo sicuro. Esegui una sincronizzazione prima di riprovare.',
+  'errors.archive_restore_unknown':
+    'Il ripristino potrebbe aver raggiunto la casella, ma l’esito è sconosciuto. Attendi la prossima sincronizzazione prima di riprovare.',
+  'errors.archive_restore_in_progress':
+    'È già in corso un ripristino di questo messaggio.',
   'errors.invalid_request': 'Richiesta non valida',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Altro / IMAP generico',
@@ -2560,6 +2568,10 @@ const ptBR: Record<string, string> = {
     'Esta referência de mensagem não pode ser verificada porque falta a UIDVALIDITY. Faça uma nova sincronização antes de tentar novamente.',
   'errors.append_uid_unknown':
     'A mensagem foi adicionada à caixa de correio, mas seu UID não pôde ser identificado com segurança. Sincronize antes de tentar novamente.',
+  'errors.archive_restore_unknown':
+    'A restauração pode ter chegado à caixa de correio, mas o resultado é desconhecido. Aguarde a próxima sincronização antes de tentar novamente.',
+  'errors.archive_restore_in_progress':
+    'Já existe uma restauração em andamento para esta mensagem.',
   'errors.invalid_request': 'Requisição inválida',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Outro / IMAP genérico',

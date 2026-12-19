@@ -4,7 +4,7 @@ import type {
   MessageSummary,
   SyncStatus,
 } from '../../shared/types'
-import { idExclusionClause, type AccountRow } from './db'
+import { idExclusion, type AccountRow } from './db'
 import { imapMessageSummary, type ImapMessageRow } from './sync-records'
 import {
   backfillThreadKeys,
@@ -151,20 +151,20 @@ export async function listMirrorMessages(
   // Exclusions must run inside SQL: filtering after LIMIT would shrink the page
   // and, because the next cursor is only returned for a full page, hide older
   // messages. Drafts a relay account keeps in another mailbox are the use case.
-  const exclusion = idExclusionClause('id', excludeIds)
+  const exclusion = idExclusion('id', excludeIds)
   const rows = before
     ? await env.DB.prepare(
         `SELECT * FROM imap_messages
-         WHERE account_id = ? AND folder = ?${exclusion}
+         WHERE account_id = ? AND folder = ?${exclusion.clause}
            AND (sent_at < ? OR (sent_at = ? AND id < ?))
          ORDER BY sent_at DESC, id DESC LIMIT ?`,
       )
-        .bind(account.id, folder, before.date, before.date, before.id, limit)
+        .bind(account.id, folder, ...exclusion.params, before.date, before.date, before.id, limit)
         .all<ImapMessageRow>()
     : await env.DB.prepare(
-        `SELECT * FROM imap_messages WHERE account_id = ? AND folder = ?${exclusion} ORDER BY sent_at DESC, id DESC LIMIT ?`,
+        `SELECT * FROM imap_messages WHERE account_id = ? AND folder = ?${exclusion.clause} ORDER BY sent_at DESC, id DESC LIMIT ?`,
       )
-        .bind(account.id, folder, limit)
+        .bind(account.id, folder, ...exclusion.params, limit)
         .all<ImapMessageRow>()
   return rows.results.map((row) => imapMessageSummary(row, account))
 }
@@ -501,7 +501,20 @@ async function runSyncChunkLocked(
     uidValidity = details.uidValidity
     const uidNext = details.uidNext
 
-    if (shouldResetOnUidValidity(row?.uid_validity, details.uidValidity)) {
+    let mustReset = shouldResetOnUidValidity(row?.uid_validity, details.uidValidity)
+    if (!mustReset && !row && details.uidValidity !== null) {
+      // imap_sync may have been lost by an older reset: detect stale mirror rows
+      // from their stored uid_validity so new ids cannot collide on the unique
+      // (account, folder, uid) index.
+      const existing = await env.DB.prepare(
+        `SELECT DISTINCT uid_validity FROM imap_messages
+          WHERE account_id = ? AND folder = ? AND uid_validity IS NOT NULL`,
+      )
+        .bind(account.id, folder)
+        .all<{ uid_validity: number }>()
+      mustReset = existing.results.some((item) => item.uid_validity !== details.uidValidity)
+    }
+    if (mustReset) {
       // The mirror rows are dropped below, and their UIDs no longer identify the
       // provider messages. Archived copies are a backup of the provider mail
       // (pruneFolder removes them too) unless provider cleanup is enabled, in

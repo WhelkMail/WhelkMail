@@ -59,6 +59,21 @@ const decoder = new TextDecoder()
 
 export class ImapError extends Error {}
 
+/**
+ * Error from an APPEND. `appendOutcomeUnknown` is true when the payload had
+ * already started to leave the client and the connection failed or timed out:
+ * the server may have stored the message. A server rejection or a failure
+ * before the payload was sent is a definite failure (false).
+ */
+export class ImapAppendError extends ImapError {
+  readonly appendOutcomeUnknown: boolean
+
+  constructor(message: string, appendOutcomeUnknown: boolean) {
+    super(message)
+    this.appendOutcomeUnknown = appendOutcomeUnknown
+  }
+}
+
 class ImapTimeoutError extends ImapError {}
 
 const COMMAND_TIMEOUT_MS = 20_000
@@ -689,6 +704,7 @@ export class ImapConnection {
     message: Uint8Array,
     flags = '(\\Seen)',
   ): Promise<{ uid: number | null; uidValidity: number | null }> {
+    this.appendPayloadStarted = false
     try {
       return await withTimeout(
         this.executeAppend(folder, message, flags),
@@ -698,10 +714,27 @@ export class ImapConnection {
     } catch (error) {
       if (error instanceof ImapTimeoutError) {
         this.close()
+        throw new ImapAppendError(
+          this.appendPayloadStarted
+            ? 'IMAP APPEND timed out after the message was sent'
+            : 'IMAP APPEND timed out before the message was sent',
+          this.appendPayloadStarted,
+        )
+      }
+      if (error instanceof ImapAppendError) {
+        throw error
+      }
+      if (this.appendPayloadStarted) {
+        throw new ImapAppendError(
+          error instanceof Error ? error.message : String(error),
+          true,
+        )
       }
       throw error
     }
   }
+
+  private appendPayloadStarted = false
 
   private async executeAppend(
     folder: string,
@@ -712,21 +745,32 @@ export class ImapConnection {
     await this.writeLine(`${tag} APPEND ${quote(folder)} ${flags} {${message.length}}`)
     const continuation = await this.readLine()
     if (!continuation.startsWith('+')) {
-      throw new ImapError(`APPEND rejected: ${continuation}`)
+      throw new ImapAppendError(`APPEND rejected: ${continuation}`, false)
     }
-    await this.writer.write(message)
-    await this.writeLine('')
-    while (true) {
-      const line = await this.readLine()
-      if (line.startsWith(`${tag} `)) {
-        if (!/^\S+ OK\b/i.test(line)) {
-          throw new ImapError(line)
+    this.appendPayloadStarted = true
+    try {
+      await this.writer.write(message)
+      await this.writeLine('')
+      while (true) {
+        const line = await this.readLine()
+        if (line.startsWith(`${tag} `)) {
+          if (!/^\S+ OK\b/i.test(line)) {
+            throw new ImapAppendError(line, false)
+          }
+          const appendUid = line.match(/\[APPENDUID\s+(\d+)\s+(\d+)\]/i)
+          return appendUid
+            ? { uid: Number(appendUid[2]), uidValidity: Number(appendUid[1]) }
+            : { uid: null, uidValidity: null }
         }
-        const appendUid = line.match(/\[APPENDUID\s+(\d+)\s+(\d+)\]/i)
-        return appendUid
-          ? { uid: Number(appendUid[2]), uidValidity: Number(appendUid[1]) }
-          : { uid: null, uidValidity: null }
       }
+    } catch (error) {
+      if (error instanceof ImapAppendError) {
+        throw error
+      }
+      throw new ImapAppendError(
+        error instanceof Error ? error.message : String(error),
+        true,
+      )
     }
   }
 

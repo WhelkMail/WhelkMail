@@ -6,6 +6,7 @@ import { getAccountRow } from '../functions/_lib/db'
 import { archiveMessageId } from '../shared/archive-id'
 import { loadRaw } from '../functions/_lib/mail/load'
 import { deleteArchivedMessage } from '../functions/_lib/deletion'
+import { findRestoredMessageIds } from '../functions/_lib/sync-restored'
 import { imapMessageId } from '../functions/_lib/mail/ids'
 
 const mocks = vi.hoisted(() => ({
@@ -99,16 +100,18 @@ function archiveRow(id: string): {
   status: string
   restored_at: string | null
   restored_rfc_message_id: string | null
+  restore_started_at: string | null
 } {
   return database
     .prepare(
-      'SELECT status, restored_at, restored_rfc_message_id FROM archived_messages WHERE id = ?',
+      'SELECT status, restored_at, restored_rfc_message_id, restore_started_at FROM archived_messages WHERE id = ?',
     )
     .bind(id)
     .executeSync<{
       status: string
       restored_at: string | null
       restored_rfc_message_id: string | null
+      restore_started_at: string | null
     }>().results[0]
 }
 
@@ -151,6 +154,11 @@ describe('archive restore', () => {
 
     const first = callRestore('arch2')
     await vi.waitFor(() => expect(mocks.appendMessageToFolder).toHaveBeenCalledTimes(1))
+    // The Message-ID and restoring status are registered before APPEND, so a
+    // concurrent sync can already recognise the new copy.
+    const pendingRow = archiveRow('arch2')
+    expect(pendingRow.status).toBe('restoring')
+    expect(pendingRow.restored_rfc_message_id).toBe('original@example.com')
     const second = await callRestore('arch2')
     expect(second.status).toBe(409)
     expect(await second.json()).toMatchObject({ code: 'archive_restore_in_progress' })
@@ -238,5 +246,58 @@ describe('archive access and errors', () => {
     )
     expect(response.status).toBe(503)
     expect(await response.json()).toMatchObject({ code: 'schema_outdated' })
+  })
+})
+
+
+describe('archive restore recovery', () => {
+  it('records an unknown APPEND outcome and retries only after the stale timeout', async () => {
+    seedArchive('arch-unknown')
+    mocks.appendMessageToFolder.mockRejectedValueOnce(
+      Object.assign(new Error('connection lost'), { appendOutcomeUnknown: true }),
+    )
+
+    const first = await callRestore('arch-unknown')
+    expect(first.status).toBe(502)
+    expect(await first.json()).toMatchObject({ code: 'archive_restore_unknown' })
+    expect(archiveRow('arch-unknown').status).toBe('restore_unknown')
+
+    const immediate = await callRestore('arch-unknown')
+    expect(immediate.status).toBe(409)
+    expect(await immediate.json()).toMatchObject({ code: 'archive_restore_unknown' })
+
+    database
+      .prepare(
+        "UPDATE archived_messages SET restore_started_at = '2020-01-01T00:00:00.000Z' WHERE id = 'arch-unknown'",
+      )
+      .executeSync()
+    const retried = await callRestore('arch-unknown')
+    expect(retried.status).toBe(200)
+    expect(archiveRow('arch-unknown').status).toBe('restored')
+  })
+
+  it('promotes an in-flight or unknown restore when a sync finds the copy', async () => {
+    seedArchive('arch-sync')
+    mocks.appendMessageToFolder.mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), { appendOutcomeUnknown: true }),
+    )
+    await callRestore('arch-sync')
+    expect(archiveRow('arch-sync').status).toBe('restore_unknown')
+
+    const restored = await findRestoredMessageIds(env, 'acc', ['<ORIGINAL@example.com>'])
+
+    expect(restored).toEqual(new Set(['original@example.com']))
+    expect(archiveRow('arch-sync').status).toBe('restored')
+    expect(archiveRow('arch-sync').restored_at).not.toBeNull()
+  })
+
+  it('refuses to touch IMAP when migration 041 is not applied', async () => {
+    seedArchive('arch-schema')
+    database.prepare('ALTER TABLE imap_messages DROP COLUMN restored_from_archive').executeSync()
+
+    const response = await callRestore('arch-schema')
+    expect(response.status).toBe(503)
+    expect(await response.json()).toMatchObject({ code: 'schema_outdated' })
+    expect(mocks.appendMessageToFolder).not.toHaveBeenCalled()
   })
 })

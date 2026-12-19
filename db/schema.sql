@@ -343,7 +343,8 @@ CREATE TABLE IF NOT EXISTS archived_messages (
   archived_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'stored',
   restored_rfc_message_id TEXT,
-  restored_at TEXT
+  restored_at TEXT,
+  restore_started_at TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archived_messages_object ON archived_messages (account_id, storage_key);

@@ -41,12 +41,22 @@ describe('UIDVALIDITY in message identity', () => {
 
 function fakeConnection(
   details: { uidValidity: number | null; uidNext: number | null; exists: number | null },
-  extra: Partial<Record<'searchHeader' | 'searchUids', (value: string) => number[]>> = {},
+  extra: Partial<
+    Record<'searchHeader' | 'searchUids', (value: string) => number[]>
+  > & { headers?: Record<number, string> } = {},
 ) {
   return {
     selectWithDetails: async () => details,
     searchHeader: async (_field: string, value: string) => extra.searchHeader?.(value) ?? [],
     searchUids: async (range: string) => extra.searchUids?.(range) ?? [],
+    fetchHeaders: async (uids: number[]) =>
+      uids.map((uid) => ({
+        uid,
+        flags: [],
+        size: 0,
+        header: extra.headers?.[uid] ?? '',
+        hasAttachments: false,
+      })),
   } as unknown as ImapConnection
 }
 
@@ -89,6 +99,9 @@ describe('safe APPENDUID fallback', () => {
       {
         searchHeader: (value) =>
           value === 'unique-1@example.com' ? [18, 21] : [],
+        headers: {
+          21: 'Message-ID: <unique-1@example.com>\r\nSubject: Test\r\n\r\n',
+        },
       },
     )
     await expect(
@@ -103,7 +116,14 @@ describe('safe APPENDUID fallback', () => {
     const messageId = 'unique-1@example.com'
     const multiple = fakeConnection(
       { uidValidity: 9, uidNext: 23, exists: 10 },
-      { searchHeader: () => [21, 22], searchUids: () => [21] },
+      {
+        searchHeader: () => [21, 22],
+        searchUids: () => [21],
+        headers: {
+          21: `Message-ID: <${messageId}>\r\n\r\n`,
+          22: `Message-ID: <${messageId}>\r\n\r\n`,
+        },
+      },
     )
     await expect(
       resolveAppendedUid(multiple, 'Drafts', messageId, { uidValidity: 9, uidNext: 21 }),
@@ -118,6 +138,24 @@ describe('safe APPENDUID fallback', () => {
     await expect(
       resolveAppendedUid(none, 'Drafts', messageId, { uidValidity: 9, uidNext: 21 }),
     ).rejects.toThrow(/Message-ID/)
+  })
+
+  it('requires the exact Message-ID and rejects a substring-only candidate', async () => {
+    const connection = fakeConnection(
+      { uidValidity: 9, uidNext: 22, exists: 10 },
+      {
+        searchHeader: () => [21],
+        headers: {
+          21: 'Message-ID: <prefix-unique-1@example.com>\r\n\r\n',
+        },
+      },
+    )
+    await expect(
+      resolveAppendedUid(connection, 'Drafts', 'unique-1@example.com', {
+        uidValidity: 9,
+        uidNext: 21,
+      }),
+    ).rejects.toThrow(/exact Message-ID/)
   })
 
   it('rejects when UIDVALIDITY changed after the APPEND', async () => {

@@ -196,10 +196,25 @@ const MIRROR_ID = /^i_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[0-9]+(?:\.[0-9]+)?$/
  * anything but letters, digits, `-`, `_` and dots. Filtering must happen inside
  * SQL: trimming a page afterwards would shorten it and drop the next cursor.
  */
-export function idExclusionClause(column: string, ids: string[], limit = 500): string {
-  const safe = ids.filter((id) => MIRROR_ID.test(id)).slice(0, limit)
+export interface IdExclusion {
+  clause: string
+  params: string[]
+}
+
+/**
+ * Exclude mirror ids in SQL with json_each instead of inlining a literal list.
+ *
+ * There is no arbitrary cap on the number of excluded ids, and the whole list
+ * is one bound parameter, so a large set of relay copies cannot truncate the
+ * exclusion or produce an oversized query string.
+ */
+export function idExclusion(column: string, ids: string[]): IdExclusion {
+  const safe = [...new Set(ids.filter((id) => MIRROR_ID.test(id)))]
   if (safe.length === 0) {
-    return ''
+    return { clause: '', params: [] }
   }
-  return ` AND ${column} NOT IN (${safe.map((id) => `'${id}'`).join(', ')})`
+  return {
+    clause: ` AND ${column} NOT IN (SELECT value FROM json_each(?))`,
+    params: [JSON.stringify(safe)],
+  }
 }
