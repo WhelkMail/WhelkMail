@@ -217,7 +217,7 @@ Existing projects keep their D1/R2 bindings and secrets; deploying the new
 release is enough. For a new Pages project:
 
 1. Create the database with `npx wrangler d1 create mail-client --binding DB --update-config` for local CLI work, or set the `DB` binding in the Pages dashboard. Remove any old local `wrangler.toml`.
-2. Create a Pages project from GitHub: build `npm run build`, output `dist`, `NODE_VERSION=22`.
+2. Create a Pages project from GitHub: build `npm run build`, output `dist`, `NODE_VERSION=24`.
 3. Add the D1 binding `DB` and the secrets `APP_PASSWORD`, `TOKEN_ENC_KEY`.
 4. Run `npm run db:init:remote` (existing databases: `npm run db:migrate:remote`).
 5. Optional Web Push: `npm run vapid`, add VAPID keys and `CRON_SECRET`, then `cp worker/wrangler.toml.example worker/wrangler.toml`, set `APP_URL` and `npm run cron:deploy`.

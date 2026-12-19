@@ -442,7 +442,7 @@ npm run lint
 ### Prerequisites
 
 - Cloudflare account with Workers & Pages enabled
-- Node.js 22+
+- Node.js 24+ (Wrangler requires at least Node.js 22.19)
 - `npx wrangler login`
 - The repository pushed to GitHub (private repositories are supported)
 
@@ -477,7 +477,7 @@ Dashboard route:
 3. Build command: `npm run build`
 4. Build output directory: `dist`
 5. Root directory: `/`
-6. Set `NODE_VERSION=22` if the default is older.
+6. Set `NODE_VERSION=24` if the default is older.
 
 CLI alternative:
 

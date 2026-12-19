@@ -20,7 +20,7 @@ This is the complete, step-by-step guide to run WhelkMail on Cloudflare. You do 
 
 - A Cloudflare account.
 - A GitHub repository containing this project.
-- Node.js 24 or newer and npm (the Pages/Workers build itself also runs on Node 22).
+- Node.js 24 or newer and npm (Wrangler requires at least Node.js 22.19; use Node 24 for local builds and Pages/Workers builds).
 - Wrangler authenticated:
   ```bash
   npx wrangler login
@@ -74,7 +74,7 @@ Dashboard equivalent: **Storage & Databases → D1 SQL Database → Create**.
 | Build output directory | `dist` |
 | Root directory | `/` |
 
-Add an environment variable `NODE_VERSION=22` in the Pages project settings if the default Node version is older.
+Add an environment variable `NODE_VERSION=24` in the Pages project settings if the default Node version is older.
 
 `functions/` is detected automatically; no extra configuration is needed.
 
