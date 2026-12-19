@@ -1,6 +1,6 @@
 {
   "name": "whelkmail",
-  "description": "WhelkMail \u2014 Gmail-style webmail client for IMAP/SMTP mailboxes, deployable on Cloudflare Workers, Pages or Docker",
+  "description": "WhelkMail — Gmail-style webmail client for IMAP/SMTP mailboxes, deployable on Cloudflare Workers, Pages or Docker",
   "author": "mlzog",
   "license": "MIT",
   "private": true,
@@ -73,7 +73,7 @@
     "esbuild": "^0.28.2",
     "oxlint": "^1.89.0",
     "typescript": "~7.0.2",
-    "vite": "^8.3.5",
+    "vite": "^8.4.4",
     "vitest": "^5.1.0",
     "wrangler": "^4.157.0"
   },
