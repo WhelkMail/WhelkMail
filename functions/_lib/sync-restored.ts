@@ -35,10 +35,14 @@ export async function findRestoredMessageIds(
       `SELECT restore_token, status FROM archived_messages
         WHERE account_id = ?
           AND status IN ('restored', 'restoring', 'restore_unknown')
-          AND (restore_folder IS NULL OR restore_folder = ?)
-          AND restore_token IN (SELECT value FROM json_each(?))`,
+          AND restore_token IN (SELECT value FROM json_each(?))
+          AND (
+            status = 'restored'
+            OR restore_folder IS NULL
+            OR restore_folder = ?
+          )`,
     )
-      .bind(accountId, folder, JSON.stringify(tokens))
+      .bind(accountId, JSON.stringify(tokens), folder)
       .all<{ restore_token: string; status: string }>()
     const matched: string[] = []
     let hasInFlight = false

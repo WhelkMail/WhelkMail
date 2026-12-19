@@ -248,6 +248,39 @@ describe('1.8.0 -> current schema upgrade', () => {
     db.close()
   })
 
+  it('retries relay pointer repair when the mirror row becomes available later', async () => {
+    const db = openV180Database()
+    migrateSqlite(db, root)
+    const env = { DB: db } as unknown as Env
+    db.prepare(
+      `INSERT INTO messages
+        (id, account_id, folder, message_id, from_email, to_json, subject, sent_at, storage_driver, storage_key, status, created_at)
+       VALUES ('m-retry', 'relay', 'sent', '<later@example.com>', 'me@example.com', '[]', 'Hi', ?, 'imap', 'imap:acc:Sent%20Mail:7', 'sent', ?)`,
+    )
+      .bind(now, now)
+      .executeSync()
+
+    // First pass: the mirror row does not exist yet, so the pointer is skipped.
+    const before = await repairLegacyRelayPointers(env, 'acc', 'sent')
+    expect(before).toEqual({ repaired: 0, skipped: 1 })
+
+    db.prepare(
+      `INSERT INTO imap_messages
+        (id, account_id, folder, uid, uid_validity, stable_key, message_id, from_email, to_json, subject, sent_at, created_at, updated_at)
+       VALUES (?, 'acc', 'sent', 7, 66, 'k7', '<later@example.com>', 'me@example.com', '[]', 'Hi', ?, ?, ?)`,
+    )
+      .bind(imapMessageId('acc', 'sent', 7, 66), now, now, now)
+      .executeSync()
+
+    const after = await repairLegacyRelayPointers(env, 'acc', 'sent')
+    expect(after).toEqual({ repaired: 1, skipped: 0 })
+    const key = db
+      .prepare("SELECT storage_key FROM messages WHERE id = 'm-retry'")
+      .executeSync<{ storage_key: string }>().results[0]?.storage_key
+    expect(parseImapPointer(key)?.uidValidity).toBe(66)
+    db.close()
+  })
+
   it('handles more than 400 legacy rows and migrates remaining UIDs on demand', async () => {
     const db = openV180Database()
     migrateSqlite(db, root)

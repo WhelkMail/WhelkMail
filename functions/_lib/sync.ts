@@ -566,10 +566,6 @@ async function runSyncChunkLocked(
     } else {
       const migration = await migrateLegacyMessageIds(env, account.id, folder, details.uidValidity)
       migrationPending = migration.remaining
-      if (!row?.relay_pointers_repaired && (folder === 'sent' || folder === 'draft')) {
-        await repairLegacyRelayPointers(env, account.id, folder)
-        relayRepairRan = true
-      }
     }
 
     if (backfillDone && shouldResumeBackfill(row, details.exists)) {
@@ -957,6 +953,15 @@ async function runSyncChunkLocked(
     }
 
     const hasMore = hasNew || hasOlder || archiveMore || migrationPending
+
+    // Retry legacy relay pointer repair after the metadata pass, when newly
+    // fetched messages are available to verify the pointer's Message-ID. Mark
+    // the folder repaired only once the sync has no more metadata to fetch.
+    if (!row?.relay_pointers_repaired && (folder === 'sent' || folder === 'draft')) {
+      await renewSyncLock(env, account.id, folder, lock)
+      await repairLegacyRelayPointers(env, account.id, folder)
+      relayRepairRan = !hasMore
+    }
 
     let synced = await countMessages(env, account.id, folder)
     if (!hasMore) {

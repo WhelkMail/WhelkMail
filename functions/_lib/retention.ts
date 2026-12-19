@@ -256,6 +256,7 @@ export async function resetMirrorCursors(env: Env, accountId: string): Promise<n
             error = NULL,
             retention_pruned = 0,
             retention_cutoff = NULL,
+            relay_pointers_repaired = 0,
             last_synced_at = NULL,
             updated_at = ?
       WHERE account_id = ?`,

@@ -230,9 +230,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       ).catch(() => undefined)
     }
     await context.env.DB.prepare(
-      'UPDATE messages SET to_json = ?, cc_json = ?, bcc_json = ?, subject = ?, snippet = ?, body_text = ?, body_html = ?, sent_at = ?, size = ?, storage_driver = ?, storage_key = ?, attachments_json = ?, thread_key = ?, status = ?, folder = ? WHERE id = ?',
+      'UPDATE messages SET message_id = ?, to_json = ?, cc_json = ?, bcc_json = ?, subject = ?, snippet = ?, body_text = ?, body_html = ?, sent_at = ?, size = ?, storage_driver = ?, storage_key = ?, attachments_json = ?, thread_key = ?, status = ?, folder = ? WHERE id = ?',
     )
       .bind(
+        messageId,
         JSON.stringify(to),
         JSON.stringify(cc),
         JSON.stringify(bcc),

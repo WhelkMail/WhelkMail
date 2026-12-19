@@ -313,6 +313,9 @@ describe('archive restore recovery', () => {
     expect(restored).toEqual(new Set([token]))
     expect(archiveRow('arch-sync').status).toBe('restored')
     expect(archiveRow('arch-sync').restored_at).not.toBeNull()
+    // Once confirmed, the token is recognised even after the user moves the
+    // restored copy to another folder of the same account.
+    expect(await findRestoredMessageIds(env, 'acc', 'c:Archive', [token])).toEqual(new Set([token]))
   })
 
   it('verifies the provider before repeating an expired unknown APPEND', async () => {

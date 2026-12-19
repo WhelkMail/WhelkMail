@@ -327,6 +327,7 @@ export async function repairLegacyRelayPointers(
       }
     }
     const updates: D1PreparedStatement[] = []
+    const updateTargets: { id: string; oldKey: string }[] = []
     for (const item of parsed) {
       const pointer = item.pointer
       if (!pointer || pointer.accountId !== accountId || !pointer.uidValidity) {
@@ -342,7 +343,9 @@ export async function repairLegacyRelayPointers(
             relayMessageId === mirrorMessageId
           ) {
             updates.push(
-              env.DB.prepare('UPDATE messages SET storage_key = ? WHERE id = ?').bind(
+              env.DB.prepare(
+                'UPDATE messages SET storage_key = ? WHERE id = ? AND storage_key = ?',
+              ).bind(
                 encodeImapPointer({
                   accountId: pointer.accountId,
                   folder: pointer.folder,
@@ -350,9 +353,10 @@ export async function repairLegacyRelayPointers(
                   uidValidity: mirror.uid_validity,
                 }),
                 item.row.id,
+                item.row.storage_key,
               ),
             )
-            repaired += 1
+            updateTargets.push({ id: item.row.id, oldKey: item.row.storage_key })
             continue
           }
           skipped += 1
@@ -361,7 +365,16 @@ export async function repairLegacyRelayPointers(
       }
     }
     if (updates.length > 0) {
-      await env.DB.batch(updates)
+      const results = await env.DB.batch(updates)
+      for (const result of results) {
+        if ((result.meta?.changes ?? 0) > 0) {
+          repaired += 1
+        } else {
+          // The row changed concurrently (e.g. the draft was saved again with a
+          // new pointer): leave that newer value untouched.
+          skipped += 1
+        }
+      }
     }
     if (rows.length < 500) {
       break
