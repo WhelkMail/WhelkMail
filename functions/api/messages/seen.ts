@@ -6,6 +6,7 @@ import type { Env } from '../../_lib/env'
 import { fail, json, readJson } from '../../_lib/http'
 import { markFolderSeen, markMessagesSeen } from '../../_lib/mail/imap'
 import { parseImapMessageId, parseRelayMessageId } from '../../_lib/mail/ids'
+import { resolveMirrorUidValidities, validityKey } from '../../_lib/mail/validity'
 import { isSchemaError, schemaOutdated } from '../../_lib/schema'
 import { queueSync } from '../../_lib/sync'
 
@@ -105,21 +106,23 @@ async function runSeen(context: Parameters<PagesFunction<Env>>[0]): Promise<Resp
 
   if ('ids' in parsed.data) {
     const groups = new Map<string, SeenGroup>()
+    const parsedImap: Array<{
+      id: string
+      accountId: string
+      folder: Folder
+      uid: number
+      uidValidity: number | undefined
+    }> = []
     for (const id of [...new Set(parsed.data.ids)]) {
       const imap = parseImapMessageId(id)
       if (imap) {
-        const uidValidity = imap.uidValidity ?? null
-        const key = `${imap.accountId}|${imap.folder}|${uidValidity ?? ''}`
-        const group = groups.get(key) ?? {
+        parsedImap.push({
+          id,
           accountId: imap.accountId,
           folder: imap.folder,
-          uidValidity,
-          ids: [],
-          uids: [],
-        }
-        group.ids.push(id)
-        group.uids.push(imap.uid)
-        groups.set(key, group)
+          uid: imap.uid,
+          uidValidity: imap.uidValidity,
+        })
         continue
       }
       if (parseRelayMessageId(id)) {
@@ -130,6 +133,38 @@ async function runSeen(context: Parameters<PagesFunction<Env>>[0]): Promise<Resp
         continue
       }
       errors.push({ ids: [id], message: 'Invalid message ID' })
+    }
+    const legacyRequests = parsedImap
+      .filter((entry) => entry.uidValidity === undefined)
+      .map((entry) => ({ accountId: entry.accountId, folder: entry.folder, uid: entry.uid }))
+    const resolvedValidity = await resolveMirrorUidValidities(
+      context.env,
+      legacyRequests,
+    )
+    for (const entry of parsedImap) {
+      const uidValidity =
+        entry.uidValidity ??
+        resolvedValidity.get(validityKey(entry.accountId, entry.folder, entry.uid)) ??
+        null
+      if (uidValidity === null) {
+        errors.push({
+          ids: [entry.id],
+          message:
+            'Message identity cannot be verified (UIDVALIDITY missing); run a new sync before retrying',
+        })
+        continue
+      }
+      const key = `${entry.accountId}|${entry.folder}|${uidValidity}`
+      const group = groups.get(key) ?? {
+        accountId: entry.accountId,
+        folder: entry.folder,
+        uidValidity,
+        ids: [],
+        uids: [],
+      }
+      group.ids.push(entry.id)
+      group.uids.push(entry.uid)
+      groups.set(key, group)
     }
 
     for (const group of groups.values()) {

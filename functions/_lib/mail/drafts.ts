@@ -4,6 +4,8 @@ import { queueSync } from '../sync'
 import { deleteDraft } from './imap'
 import { parseImapMessageId, parseRelayMessageId } from './ids'
 import { parseImapPointer, removeStoredCopy } from './relay-target'
+import { resolveMirrorUidValidities, validityKey } from './validity'
+import { UidValidityUnverifiedError } from './errors'
 
 export async function deleteDraftById(
   env: Env,
@@ -21,11 +23,14 @@ export async function deleteDraftById(
     }
     let uidValidity = imapId.uidValidity ?? null
     if (uidValidity === null) {
-      const mirror = await env.DB.prepare('SELECT uid_validity FROM imap_messages WHERE id = ?')
-        .bind(id)
-        .first<{ uid_validity: number | null }>()
-        .catch(() => null)
-      uidValidity = mirror?.uid_validity ?? null
+      const resolved = await resolveMirrorUidValidities(env, [
+        { accountId: imapId.accountId, folder: 'draft', uid: imapId.uid },
+      ])
+      uidValidity =
+        resolved.get(validityKey(imapId.accountId, 'draft', imapId.uid)) ?? null
+    }
+    if (uidValidity === null) {
+      throw new UidValidityUnverifiedError('draft')
     }
     await deleteDraft(env, account, imapId.uid, uidValidity)
     return
@@ -44,9 +49,14 @@ export async function deleteDraftById(
   const account = await getAccountRow(env, row.account_id)
   if (account) {
     try {
-      await removeStoredCopy(env, account, row.storage_driver, row.storage_key)
-    } catch {
-      // best effort
+      await removeStoredCopy(env, account, row.storage_driver, row.storage_key, row.folder)
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+      if (code === 'uidvalidity_unverified' || code === 'uidvalidity_changed') {
+        throw error
+      }
+      // best effort for storage cleanup failures
     }
   }
   // The draft was a real message in another mailbox: refresh that folder so the

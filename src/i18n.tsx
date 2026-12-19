@@ -827,6 +827,10 @@ const en: Record<string, string> = {
   'errors.internal': 'Internal error',
   'errors.uidvalidity_changed':
     'The mail folder was recreated by the provider and its message numbers changed. Run a new sync before retrying.',
+  'errors.uidvalidity_unverified':
+    'This message reference cannot be verified because its UIDVALIDITY is missing. Run a new sync before retrying.',
+  'errors.append_uid_unknown':
+    'The message was appended to the mailbox, but its UID could not be identified safely. Run a sync before retrying.',
   'errors.invalid_request': 'Invalid request',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Other / generic IMAP',
@@ -1690,6 +1694,10 @@ const it: Record<string, string> = {
   'errors.internal': 'Errore interno',
   'errors.uidvalidity_changed':
     'La cartella è stata ricreata dal provider e i numeri dei messaggi sono cambiati. Esegui una nuova sincronizzazione prima di riprovare.',
+  'errors.uidvalidity_unverified':
+    'Questo riferimento al messaggio non può essere verificato perché manca la UIDVALIDITY. Esegui una nuova sincronizzazione prima di riprovare.',
+  'errors.append_uid_unknown':
+    'Il messaggio è stato aggiunto alla casella, ma il suo UID non è stato identificato in modo sicuro. Esegui una sincronizzazione prima di riprovare.',
   'errors.invalid_request': 'Richiesta non valida',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Altro / IMAP generico',
@@ -2548,6 +2556,10 @@ const ptBR: Record<string, string> = {
   'errors.internal': 'Erro interno',
   'errors.uidvalidity_changed':
     'A pasta foi recriada pelo provedor e a numeração das mensagens mudou. Faça uma nova sincronização antes de tentar novamente.',
+  'errors.uidvalidity_unverified':
+    'Esta referência de mensagem não pode ser verificada porque falta a UIDVALIDITY. Faça uma nova sincronização antes de tentar novamente.',
+  'errors.append_uid_unknown':
+    'A mensagem foi adicionada à caixa de correio, mas seu UID não pôde ser identificado com segurança. Sincronize antes de tentar novamente.',
   'errors.invalid_request': 'Requisição inválida',
   // Preset names and setup hints from shared/presets.ts (labelKey/noteKey).
   'presets.custom.label': 'Outro / IMAP genérico',

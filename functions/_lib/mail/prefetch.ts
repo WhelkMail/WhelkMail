@@ -9,6 +9,7 @@ import type { AccountRow } from '../db'
 import type { Env } from '../env'
 import { resolveFolderName, selectVerified, withImap } from './imap'
 import { parseImapMessageId } from './ids'
+import { resolveMirrorUidValidities, validityKey } from './validity'
 
 export async function prefetchMessageBodies(
   env: Env,
@@ -17,9 +18,13 @@ export async function prefetchMessageBodies(
   ids: string[],
   limit = 3,
 ): Promise<void> {
-  const candidates: { id: string; uid: number; uidValidity: number | null }[] = []
+  const rawCandidates: Array<{
+    id: string
+    uid: number
+    uidValidity: number | undefined
+  }> = []
   for (const id of ids) {
-    if (candidates.length >= limit) {
+    if (rawCandidates.length >= limit) {
       break
     }
     const parsed = parseImapMessageId(id)
@@ -29,9 +34,26 @@ export async function prefetchMessageBodies(
     if (await getCachedBody(env, id)) {
       continue
     }
-    candidates.push({ id, uid: parsed.uid, uidValidity: parsed.uidValidity ?? null })
+    rawCandidates.push({ id, uid: parsed.uid, uidValidity: parsed.uidValidity })
   }
-  if (candidates.length === 0 || !bodyCacheAvailable()) {
+  if (rawCandidates.length === 0 || !bodyCacheAvailable()) {
+    return
+  }
+  const legacyRequests = rawCandidates
+    .filter((item) => item.uidValidity === undefined)
+    .map((item) => ({ accountId: account.id, folder, uid: item.uid }))
+  const resolved = await resolveMirrorUidValidities(env, legacyRequests)
+  const candidates: { id: string; uid: number; uidValidity: number }[] = []
+  for (const item of rawCandidates) {
+    const uidValidity =
+      item.uidValidity ?? resolved.get(validityKey(account.id, folder, item.uid)) ?? null
+    // Legacy ids without a mirror row cannot prove their identity: skip the
+    // prefetch instead of guessing a UIDVALIDITY.
+    if (uidValidity !== null) {
+      candidates.push({ id: item.id, uid: item.uid, uidValidity })
+    }
+  }
+  if (candidates.length === 0) {
     return
   }
   const sizes = new Map<string, number>()

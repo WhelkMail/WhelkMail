@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Archive, Download, ExternalLink, RotateCcw } from 'lucide-react'
 import type { ArchiveEntry } from '../../shared/types'
+import { archiveMessageId } from '../../shared/archive-id'
 import { useI18n } from '../i18n'
 import { api } from '../lib/api'
 import { errorText } from '../lib/errors'
@@ -118,13 +119,13 @@ function ArchivePanel({ onOpen }: { onOpen: (id: string) => void }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onOpen(entry.originalMessageId)}
+                    onClick={() => onOpen(archiveMessageId(entry.id))}
                     className="flex items-center gap-1 rounded-lg border border-line bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
                   >
                     <ExternalLink size={12} /> {t('archive.open')}
                   </button>
                   <a
-                    href={api.rawUrl(entry.originalMessageId)}
+                    href={api.rawUrl(archiveMessageId(entry.id))}
                     className="flex items-center gap-1 rounded-lg border border-line bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
                   >
                     <Download size={12} /> {t('archive.download')}

@@ -65,6 +65,9 @@ export async function deleteArchivedMessage(
   if (message.folder !== 'inbox') {
     return 'skipped'
   }
+  if (message.restored_from_archive) {
+    return 'skipped'
+  }
   if (!message.archived || !message.archive_key) {
     return 'not_archived'
   }
@@ -82,7 +85,8 @@ export async function deleteArchivedMessage(
     return 'failed'
   }
   try {
-    await moveToTrash(env, account, parsed.folder, parsed.uid, parsed.uidValidity ?? null)
+    const uidValidity = parsed.uidValidity ?? message.uid_validity ?? null
+    await moveToTrash(env, account, parsed.folder, parsed.uid, uidValidity)
     await logDeletion(env, account.id, message.id, 'done')
     return 'done'
   } catch (error) {

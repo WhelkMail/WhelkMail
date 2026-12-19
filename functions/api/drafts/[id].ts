@@ -7,6 +7,18 @@ export const onRequestDelete: PagesFunction<Env> = async (context) => {
   try {
     await deleteDraftById(context.env, id, (promise) => context.waitUntil(promise))
   } catch (error) {
+    if (
+      error &&
+      typeof error === 'object' &&
+      (error as { code?: unknown }).code === 'uidvalidity_unverified'
+    ) {
+      return fail(
+        error instanceof Error ? error.message : 'Message identity cannot be verified',
+        409,
+        undefined,
+        'uidvalidity_unverified',
+      )
+    }
     return fail(
       'Deleting the draft failed',
       500,

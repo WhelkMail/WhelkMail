@@ -7,6 +7,7 @@ import { archiveStorageCandidates, storageForDriver } from '../storage'
 import { loadCopyBytes, parseImapPointer } from './relay-target'
 import { fetchMessage } from './imap'
 import { parseImapMessageId, parseRelayMessageId } from './ids'
+import { parseArchiveMessageId } from '../../../shared/archive-id'
 
 async function markMirrorRead(env: Env, id: string): Promise<boolean> {
   try {
@@ -48,6 +49,60 @@ export async function loadRaw(
   id: string,
   markRead = false,
 ): Promise<LoadedRaw | null> {
+  const archiveId = parseArchiveMessageId(id)
+  if (archiveId) {
+    let row: {
+      account_id: string
+      original_message_id: string
+      storage_driver: string
+      storage_key: string
+    } | null = null
+    try {
+      row = await env.DB.prepare(
+        `SELECT account_id, original_message_id, storage_driver, storage_key
+           FROM archived_messages WHERE id = ?`,
+      )
+        .bind(archiveId)
+        .first<{
+          account_id: string
+          original_message_id: string
+          storage_driver: string
+          storage_key: string
+        }>()
+    } catch (error) {
+      if (!isSchemaError(error)) {
+        throw error
+      }
+    }
+    if (!row) {
+      return null
+    }
+    const account = await getAccountRow(env, row.account_id)
+    if (!account) {
+      return null
+    }
+    for (const archiveStorage of archiveStorageCandidates(
+      env,
+      account,
+      row.storage_driver,
+    )) {
+      const object = await archiveStorage.get(row.storage_key)
+      if (!object) {
+        continue
+      }
+      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer())
+      const folder = parseImapMessageId(row.original_message_id)?.folder ?? 'inbox'
+      return {
+        bytes,
+        account,
+        folder,
+        source: 'archive',
+        needsSeen: false,
+        uidValidity: null,
+      }
+    }
+    return null
+  }
   const imapId = parseImapMessageId(id)
   if (imapId) {
     const account = await getAccountRow(env, imapId.accountId)
@@ -199,7 +254,7 @@ export async function loadRaw(
   }
   const pointer = parseImapPointer(row.storage_key)
   if (pointer) {
-    const bytes = await loadCopyBytes(env, pointer)
+    const bytes = await loadCopyBytes(env, pointer, row.folder as Folder)
     if (!bytes) {
       return null
     }

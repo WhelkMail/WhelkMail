@@ -5,8 +5,9 @@ import { getAccountRow, type AccountRow } from '../../_lib/db'
 import type { Env } from '../../_lib/env'
 import { fail, json, readJson } from '../../_lib/http'
 import { moveMessages } from '../../_lib/mail/imap'
-import { imapMessageId, parseImapMessageId, parseRelayMessageId } from '../../_lib/mail/ids'
-import { parseImapPointer, removeStoredCopy } from '../../_lib/mail/relay-target'
+import { parseImapMessageId, parseRelayMessageId } from '../../_lib/mail/ids'
+import { parseImapPointer, pointerMirrorId, removeStoredCopy, resolvePointerValidity } from '../../_lib/mail/relay-target'
+import { resolveMirrorUidValidities, validityKey } from '../../_lib/mail/validity'
 import { isSchemaError, schemaOutdated } from '../../_lib/schema'
 import { queueSync } from '../../_lib/sync'
 
@@ -67,9 +68,20 @@ async function deleteRelayMessages(
     let copyCleared = !row.storage_key
     if (account && row.storage_key) {
       try {
-        await removeStoredCopy(env, account, row.storage_driver, row.storage_key)
+        await removeStoredCopy(env, account, row.storage_driver, row.storage_key, row.folder)
         copyCleared = true
-      } catch {
+      } catch (error) {
+        const code =
+          error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+        if (code === 'uidvalidity_unverified' || code === 'uidvalidity_changed') {
+          // Refuse the deletion instead of leaving an unverified copy behind or
+          // touching a message from another folder generation.
+          errors.push({
+            ids: [id],
+            message: error instanceof Error ? error.message : 'Message identity cannot be verified',
+          })
+          continue
+        }
         // The D1 row is still removed if the copy cleanup fails.
       }
     }
@@ -81,9 +93,10 @@ async function deleteRelayMessages(
     // that row too, or it would reappear as a ghost once the relay row is gone.
     const pointer = parseImapPointer(row.storage_key)
     if (pointer && copyCleared && (row.folder === 'sent' || row.folder === 'draft')) {
-      await removeMirrorRows(env, [
-        imapMessageId(pointer.accountId, row.folder, pointer.uid, pointer.uidValidity ?? null),
-      ])
+      const mirrorId = await pointerMirrorId(env, pointer, row.folder)
+      if (mirrorId) {
+        await removeMirrorRows(env, [mirrorId])
+      }
       const target = await getAccountRow(env, pointer.accountId)
       if (target) {
         await queueSync(env, target, row.folder, waitUntil).catch(() => undefined)
@@ -135,10 +148,12 @@ async function moveRelayMessages(
       continue
     }
     try {
-      await moveMessages(env, account, 'sent', [pointer.uid], target, pointer.uidValidity ?? null)
-      await removeMirrorRows(env, [
-        imapMessageId(pointer.accountId, 'sent', pointer.uid, pointer.uidValidity ?? null),
-      ])
+      const uidValidity = await resolvePointerValidity(env, pointer, 'sent')
+      const mirrorId = await pointerMirrorId(env, pointer, 'sent')
+      await moveMessages(env, account, 'sent', [pointer.uid], target, uidValidity)
+      if (mirrorId) {
+        await removeMirrorRows(env, [mirrorId])
+      }
       await env.DB.batch([
         env.DB.prepare('DELETE FROM message_labels WHERE message_id = ?').bind(id),
         env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(rawId),
@@ -187,21 +202,23 @@ async function runActions(context: Parameters<PagesFunction<Env>>[0]): Promise<R
   const groups = new Map<string, ImapGroup>()
   const relayIds: string[] = []
   const errors: ActionError[] = []
+  const parsedImap: Array<{
+    id: string
+    accountId: string
+    folder: Folder
+    uid: number
+    uidValidity: number | undefined
+  }> = []
   for (const id of [...new Set(ids)]) {
     const imap = parseImapMessageId(id)
     if (imap) {
-      const uidValidity = imap.uidValidity ?? null
-      const key = `${imap.accountId}|${imap.folder}|${uidValidity ?? ''}`
-      const group = groups.get(key) ?? {
+      parsedImap.push({
+        id,
         accountId: imap.accountId,
         folder: imap.folder,
-        uidValidity,
-        ids: [],
-        uids: [],
-      }
-      group.ids.push(id)
-      group.uids.push(imap.uid)
-      groups.set(key, group)
+        uid: imap.uid,
+        uidValidity: imap.uidValidity,
+      })
       continue
     }
     if (parseRelayMessageId(id)) {
@@ -209,6 +226,38 @@ async function runActions(context: Parameters<PagesFunction<Env>>[0]): Promise<R
       continue
     }
     errors.push({ ids: [id], message: 'Invalid message ID' })
+  }
+  // Legacy ids without UIDVALIDITY are resolved from the mirror row; when no
+  // row can prove which generation the UID belongs to, the action is refused
+  // instead of touching whichever message now owns that UID.
+  const legacyRequests = parsedImap
+    .filter((entry) => entry.uidValidity === undefined)
+    .map((entry) => ({ accountId: entry.accountId, folder: entry.folder, uid: entry.uid }))
+  const resolvedValidity = await resolveMirrorUidValidities(context.env, legacyRequests)
+  for (const entry of parsedImap) {
+    const uidValidity =
+      entry.uidValidity ??
+      resolvedValidity.get(validityKey(entry.accountId, entry.folder, entry.uid)) ??
+      null
+    if (uidValidity === null) {
+      errors.push({
+        ids: [entry.id],
+        message:
+          'Message identity cannot be verified (UIDVALIDITY missing); run a new sync before retrying',
+      })
+      continue
+    }
+    const key = `${entry.accountId}|${entry.folder}|${uidValidity}`
+    const group = groups.get(key) ?? {
+      accountId: entry.accountId,
+      folder: entry.folder,
+      uidValidity,
+      ids: [],
+      uids: [],
+    }
+    group.ids.push(entry.id)
+    group.uids.push(entry.uid)
+    groups.set(key, group)
   }
 
   const queued = new Set<string>()

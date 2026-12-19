@@ -1,29 +1,30 @@
 import type {
   Folder,
-  Mailbox,
   MailboxSyncState,
   MessageSummary,
   SyncStatus,
 } from '../../shared/types'
 import { idExclusionClause, type AccountRow } from './db'
+import { imapMessageSummary, type ImapMessageRow } from './sync-records'
+import {
+  backfillThreadKeys,
+  resolveThreadKeys,
+  transferLabels,
+} from './sync-threads'
+import { backfillSnippets, reapplyFilters } from './sync-content'
+import { countArchived, removeArchiveObjects, type ArchiveRow } from './sync-archive'
 import type { Env } from './env'
 import type { PageCursor } from '../../shared/paging'
 import type { ImapConnection, ImapHeader } from './imap/client'
 import { MISSING_FOLDER, withImap, resolveFolderName } from './mail/imap'
+import { normalizeMessageId } from './mail/thread-key'
+import { findRestoredMessageIds } from './sync-restored'
 import { applyFilters } from './filters'
+import { indexMessageText } from './mail/search-text'
 import { autoReplyConfig } from './auto-reply'
 import { enqueueAutomationTask } from './automation-tasks'
 import { archiveIndexStatement, archiveUpdateStatement } from './mail/archive-update'
-import {
-  isReplySubject,
-  normalizeMessageId,
-  normalizeSubject,
-  referenceIds,
-  threadKeyFor,
-} from './mail/thread-key'
-import { archiveStorageForDriver, getImapArchiveStorage } from './storage'
-import { archiveRemovalOutcome, archiveRemovalPlan } from './storage/purge-plan'
-import { recordCleanupFailures, type PurgeFailure } from './storage/cleanup-log'
+import { getImapArchiveStorage } from './storage'
 import { imapMessageId, imapMessageIdPrefix } from './mail/ids'
 import { migrateLegacyMessageIds } from './sync-migrate'
 import {
@@ -35,29 +36,28 @@ import {
 import {
   aliasAddresses,
   bodyText,
-  cleanPreviewText,
   dateOf,
   parseFull,
   parseHeaders,
   toMailbox,
   toMailboxes,
 } from './mail/parse'
-import { indexMessageText } from './mail/search-text'
-import { isSchemaError } from './schema'
 import {
   advanceSyncWindow,
   backfillRanges,
   hasUidsAbove,
   isBackfillComplete,
-  MAX_INDEXED_BODY_BYTES,
   rewindBackfillWindow,
   selectOlderUids,
   shouldResetOnUidValidity,
   shouldResumeBackfill,
-  SNIPPET_BATCH,
+  reconciledRetentionPruned,
 } from './sync-plan'
 
 export const SYNC_FOLDERS: Folder[] = ['inbox', 'sent', 'draft', 'spam']
+export { imapMessageSummary, type ImapMessageRow } from './sync-records'
+export { backfillThreadKeys } from './sync-threads'
+export { reapplyFilters } from './sync-content'
 const CHUNK_SIZE = 40
 const BACKFILL_WINDOW = 400
 const FLAG_WINDOW = 120
@@ -77,44 +77,6 @@ export interface SyncRow {
   retention_pruned: number
   retention_cutoff: string | null
   updated_at: string
-}
-
-export interface ImapMessageRow {
-  id: string
-  account_id: string
-  folder: string
-  uid: number
-  uid_validity: number | null
-  stable_key: string
-  message_id: string | null
-  thread_key: string | null
-  from_name: string | null
-  from_email: string
-  to_json: string
-  cc_json: string
-  bcc_json: string
-  aliases_json: string
-  aliases_checked: number
-  subject: string
-  snippet: string
-  search_text: string
-  sent_at: string
-  size: number
-  unread: number
-  has_attachments: number
-  archived: number
-  archive_key: string | null
-  filter_pending: number
-  created_at: string
-  updated_at: string
-}
-
-function parseJson<T>(value: string, fallback: T): T {
-  try {
-    return JSON.parse(value) as T
-  } catch {
-    return fallback
-  }
 }
 
 function syncStatus(value: string): SyncStatus {
@@ -177,30 +139,6 @@ export async function getSyncStates(env: Env, accountId: string): Promise<Mailbo
   return [...standard, ...custom]
 }
 
-export function imapMessageSummary(row: ImapMessageRow, account: AccountRow): MessageSummary {
-  return {
-    id: row.id,
-    accountId: row.account_id,
-    accountEmail: account.email,
-    accountName: account.display_name,
-    folder: row.folder as Folder,
-    from: { name: row.from_name, email: row.from_email },
-    to: parseJson<Mailbox[]>(row.to_json, []),
-    cc: parseJson<Mailbox[]>(row.cc_json, []),
-    bcc: parseJson<Mailbox[]>(row.bcc_json, []),
-    aliases: parseJson<string[]>(row.aliases_json ?? '[]', []),
-    subject: row.subject,
-    // Clean on read too, so snippets stored before the parser handled the
-    // invisible layout entities (`&zwnj;`, `&#847;`, `&#8199;`, …) render clean.
-    snippet: cleanPreviewText(row.snippet),
-    date: row.sent_at,
-    unread: Boolean(row.unread),
-    hasAttachments: Boolean(row.has_attachments),
-    status: row.folder === 'draft' ? 'draft' : 'sent',
-    labelIds: [],
-    threadKey: row.thread_key ?? null,
-  }
-}
 
 export async function listMirrorMessages(
   env: Env,
@@ -353,169 +291,6 @@ export async function markSyncError(
   })
 }
 
-async function transferLabels(
-  env: Env,
-  accountId: string,
-  headers: { id: string; stableKey: string; folder: Folder }[],
-): Promise<void> {
-  if (headers.length === 0) {
-    return
-  }
-  const keys = [...new Set(headers.map((header) => header.stableKey))]
-  if (keys.length === 0) {
-    return
-  }
-  const ids = headers.map((header) => header.id)
-  const keysJson = JSON.stringify(keys)
-  const idsJson = JSON.stringify(ids)
-  const stale = await env.DB.prepare(
-    `SELECT id, stable_key FROM imap_messages
-      WHERE account_id = ?
-        AND stable_key IN (SELECT value FROM json_each(?))
-        AND id NOT IN (SELECT value FROM json_each(?))`,
-  )
-    .bind(accountId, keysJson, idsJson)
-    .all<{ id: string; stable_key: string }>()
-  if (stale.results.length === 0) {
-    return
-  }
-  const byKey = new Map(headers.map((header) => [header.stableKey, header]))
-  // `stable_key` is not guaranteed unique (a deterministic fallback when the
-  // message has no Message-ID). Only transfer labels when exactly one old and
-  // one new message share the key, so labels never land on the wrong message.
-  const newKeyCount = new Map<string, number>()
-  for (const header of headers) {
-    newKeyCount.set(header.stableKey, (newKeyCount.get(header.stableKey) ?? 0) + 1)
-  }
-  const oldKeyCount = new Map<string, number>()
-  for (const row of stale.results) {
-    oldKeyCount.set(row.stable_key, (oldKeyCount.get(row.stable_key) ?? 0) + 1)
-  }
-  const oldIds = stale.results.map((row) => row.id)
-  let labels: { results: { message_id: string; label_id: string }[] } = { results: [] }
-  if (oldIds.length > 0) {
-    labels = await env.DB.prepare(
-      'SELECT message_id, label_id FROM message_labels WHERE message_id IN (SELECT value FROM json_each(?))',
-    )
-      .bind(JSON.stringify(oldIds))
-      .all<{ message_id: string; label_id: string }>()
-  }
-  const createdAt = new Date().toISOString()
-  const statements: D1PreparedStatement[] = []
-  const transferredOldIds = new Set<string>()
-  for (const row of stale.results) {
-    const target = byKey.get(row.stable_key)
-    if (!target) {
-      continue
-    }
-    if ((newKeyCount.get(row.stable_key) ?? 0) !== 1 || (oldKeyCount.get(row.stable_key) ?? 0) !== 1) {
-      // Ambiguous key: leave the labels on the old row instead of guessing.
-      continue
-    }
-    for (const label of labels.results.filter((item) => item.message_id === row.id)) {
-      statements.push(
-        env.DB.prepare(
-          'INSERT OR IGNORE INTO message_labels (message_id, account_id, folder, label_id, created_at) VALUES (?, ?, ?, ?, ?)',
-        ).bind(target.id, accountId, target.folder, label.label_id, createdAt),
-      )
-    }
-    transferredOldIds.add(row.id)
-  }
-  for (const oldId of oldIds) {
-    if (!transferredOldIds.has(oldId)) {
-      continue
-    }
-    statements.push(
-      env.DB.prepare('DELETE FROM message_labels WHERE message_id = ?').bind(oldId),
-    )
-  }
-  if (statements.length > 0) {
-    await env.DB.batch(statements)
-  }
-}
-
-interface ArchiveRow {
-  id: string
-  archive_key: string | null
-  archive_driver: string | null
-}
-
-/**
- * Remove the archived objects of rows that are being dropped from the mirror.
- *
- * Failures are recorded in `storage_cleanup_log` so an object that could not be
- * deleted is at least traceable, exactly like an account purge.
- */
-async function removeArchiveObjects(
-  env: Env,
-  account: AccountRow,
-  rows: ArchiveRow[],
-): Promise<void> {
-  const failures: PurgeFailure[] = []
-  const removedKeys: string[] = []
-  for (const row of rows) {
-    if (!row.archive_key) {
-      continue
-    }
-    const plan = archiveRemovalPlan(row.archive_driver)
-    let error: unknown = null
-    let attempted = false
-    let unavailable = false
-    // A recorded driver is authoritative: only that backend is touched, so a
-    // delete that "succeeds" on the other backend (R2 is idempotent, Drive
-    // treats 404 as success) cannot hide an object left on the real one. An
-    // unknown/legacy driver is attempted on every backend, and the reference is
-    // kept if any of them is unavailable.
-    for (const driver of plan.drivers) {
-      const storage = archiveStorageForDriver(env, account, driver)
-      if (!storage) {
-        unavailable = true
-        continue
-      }
-      attempted = true
-      try {
-        await storage.remove(row.archive_key)
-      } catch (removeError) {
-        error = removeError
-      }
-    }
-    const outcome = archiveRemovalOutcome({
-      known: plan.known,
-      attempted,
-      unavailable,
-      failed: error !== null,
-    })
-    if (outcome === 'removed') {
-      removedKeys.push(row.archive_key)
-    } else {
-      failures.push({
-        driver: row.archive_driver ?? 'archive',
-        key: row.archive_key,
-        error:
-          error instanceof Error
-            ? error.message
-            : unavailable
-              ? 'An archive backend is not available; keeping the reference'
-              : 'No archive backend is configured for this object',
-      })
-    }
-  }
-  if (removedKeys.length > 0) {
-    // Drop the index rows only for objects that are actually gone; a failed
-    // removal stays in the index so an account purge can retry it.
-    const statements: D1PreparedStatement[] = removedKeys.map((key) =>
-      env.DB.prepare('DELETE FROM archived_messages WHERE account_id = ? AND storage_key = ?').bind(
-        account.id,
-        key,
-      ),
-    )
-    await env.DB.batch(statements).catch(() => undefined)
-  }
-  if (failures.length > 0) {
-    await recordCleanupFailures(env, account, failures).catch(() => undefined)
-  }
-}
-
 async function pruneFolder(
   env: Env,
   accountId: string,
@@ -654,351 +429,6 @@ async function backfillAliases(
  * slowly turn the mirror into something worth searching without turning every
  * sync into a full download.
  */
-async function backfillSnippets(
-  env: Env,
-  connection: ImapConnection,
-  account: AccountRow,
-  folder: Folder,
-  limit = SNIPPET_BATCH,
-): Promise<number> {
-  const pending = await env.DB.prepare(
-    `SELECT id, uid FROM imap_messages
-     WHERE account_id = ? AND folder = ? AND snippet = '' AND size <= ?
-     ORDER BY uid DESC LIMIT ?`,
-  )
-    .bind(account.id, folder, MAX_INDEXED_BODY_BYTES, limit)
-    .all<{ id: string; uid: number }>()
-  let indexed = 0
-  const indexedIds: string[] = []
-  for (const row of pending.results) {
-    try {
-      const bytes = await connection.fetchFull(row.uid)
-      const email = await parseFull(bytes)
-      const text = bodyText(email)
-      if (!text.trim()) {
-        continue
-      }
-      await indexMessageText(env, row.id, text)
-      indexed += 1
-      indexedIds.push(row.id)
-    } catch {
-      // Transient fetch errors: the next chunk retries the same messages.
-    }
-  }
-  // Filters that read the snippet could not run at ingest, when the body was not
-  // downloaded yet. Re-evaluate them now that it is known; the labeling is
-  // idempotent, so running them again costs a lookup, not a duplicate.
-  await reapplyFilters(env, account, indexedIds)
-  return indexed
-}
-
-/**
- * Run the enabled filters again on the rows identified by `ids`.
- *
- * Used after a body is indexed: a header-only ingest cannot evaluate the
- * `has_words`/`doesnt_have` criteria, and the first sync pass would otherwise
- * leave that mail unlabelled forever.
- */
-export async function reapplyFilters(env: Env, account: AccountRow, ids: string[]): Promise<void> {
-  const unique = [...new Set(ids)]
-  if (unique.length === 0) {
-    return
-  }
-  for (let index = 0; index < unique.length; index += 50) {
-    const chunk = unique.slice(index, index + 50)
-    const placeholders = chunk.map(() => '?').join(', ')
-    const rows = await env.DB.prepare(
-      `SELECT * FROM imap_messages WHERE id IN (${placeholders})`,
-    )
-      .bind(...chunk)
-      .all<ImapMessageRow>()
-    const pendingInbox = new Set(
-      rows.results
-        .filter((row) => row.folder === 'inbox' && Boolean(row.filter_pending))
-        .map((row) => row.id),
-    )
-    // The return value is the forwarding matches. A message whose filters were
-    // deferred until its body arrived (header-only ingest, cursor already past
-    // it) must still get its forward queued now; historical mail that was never
-    // marked pending is not forwarded retroactively.
-    const forwards = await applyFilters(
-      env,
-      account.id,
-      rows.results.map((row) => imapMessageSummary(row, account)),
-    )
-    if (pendingInbox.size > 0) {
-      for (const match of forwards) {
-        if (!match.messageId || !pendingInbox.has(match.messageId)) {
-          continue
-        }
-        await enqueueAutomationTask(env, {
-          accountId: account.id,
-          messageId: match.messageId,
-          kind: 'forward',
-          target: match.filterId,
-        })
-      }
-      const pendingIds = [...pendingInbox]
-      for (let pendingIndex = 0; pendingIndex < pendingIds.length; pendingIndex += 90) {
-        const pendingChunk = pendingIds.slice(pendingIndex, pendingIndex + 90)
-        const pendingPlaceholders = pendingChunk.map(() => '?').join(', ')
-        await env.DB.prepare(
-          `UPDATE imap_messages SET filter_pending = 0 WHERE id IN (${pendingPlaceholders})`,
-        )
-          .bind(...pendingChunk)
-          .run()
-      }
-    }
-  }
-}
-
-interface ThreadCandidate {
-  id: string
-  stableKey: string
-  messageId: string | null
-  inReplyTo: string | null
-  references: string | null
-  subject: string | null
-}
-
-/**
- * Conversation keys for a batch of messages.
- *
- * The parent row is looked up by `stable_key` (`mid:<message-id>`, indexed) in
- * both the raw and the bracket-less form, because providers disagree on how they
- * keep the header. A parent that has no key yet is a legacy row: its own
- * Message-ID becomes the root and it is repaired in the same batch, so old mail
- * joins the conversation without a rescan.
- */
-async function resolveThreadKeys(
-  env: Env,
-  accountId: string,
-  candidates: ThreadCandidate[],
-): Promise<Map<string, string>> {
-  const keys = new Map<string, string>()
-  if (candidates.length === 0) {
-    return keys
-  }
-
-  const variantsFor = (candidate: ThreadCandidate): string[] => {
-    const raw = referenceIds(candidate.references)[0]
-    const parent = candidate.inReplyTo?.trim()
-    const values: string[] = []
-    for (const value of [raw, parent]) {
-      if (!value) {
-        continue
-      }
-      const lower = value.toLowerCase()
-      values.push(`mid:${lower}`, `mid:${normalizeMessageId(lower)}`)
-    }
-    return values
-  }
-
-  const wanted = new Set<string>()
-  for (const candidate of candidates) {
-    for (const variant of variantsFor(candidate)) {
-      wanted.add(variant)
-    }
-  }
-
-  const parents = new Map<
-    string,
-    { stableKey: string; threadKey: string | null; messageId: string | null }
-  >()
-  const list = [...wanted].slice(0, 100)
-  if (list.length > 0) {
-    const rows = await env.DB.prepare(
-      `SELECT stable_key, thread_key, message_id FROM imap_messages
-        WHERE account_id = ? AND stable_key IN (SELECT value FROM json_each(?))`,
-    )
-      .bind(accountId, JSON.stringify(list))
-      .all<{ stable_key: string; thread_key: string | null; message_id: string | null }>()
-    for (const row of rows.results) {
-      parents.set(row.stable_key, {
-        stableKey: row.stable_key,
-        threadKey: row.thread_key ?? null,
-        messageId: row.message_id,
-      })
-    }
-  }
-
-  // A reply that lost its References still shares the subject of its thread: use
-  // the conversation already stored for that subject, the way Gmail does.
-  const subjectKeys = new Map<string, string>()
-  const subjects = new Set<string>()
-  for (const candidate of candidates) {
-    const normalized = normalizeSubject(candidate.subject)
-    if (!normalized) {
-      continue
-    }
-    subjects.add(normalized)
-    subjects.add((candidate.subject ?? '').trim().toLowerCase())
-  }
-  const subjectList = [...subjects].slice(0, 100)
-  if (subjectList.length > 0) {
-    const rows = await env.DB.prepare(
-      `SELECT subject, COALESCE(thread_key, stable_key) AS key FROM imap_messages
-       WHERE account_id = ? AND lower(subject) IN (SELECT value FROM json_each(?))`,
-    )
-      .bind(accountId, JSON.stringify(subjectList))
-      .all<{ subject: string; key: string }>()
-    for (const row of rows.results) {
-      const normalized = normalizeSubject(row.subject)
-      if (normalized && !subjectKeys.has(normalized)) {
-        subjectKeys.set(normalized, row.key)
-      }
-    }
-  }
-
-  // A reply can answer a message the app sent: that copy lives in `messages`,
-  // not in the mirror, so the conversation of the original has to be found there.
-  const relayParents = new Map<string, { id: string; threadKey: string | null; messageId: string | null }>()
-  const wantedParents = [
-    ...new Set(
-      candidates
-        .map(
-          (candidate) =>
-            normalizeMessageId(candidate.inReplyTo) ||
-            normalizeMessageId(referenceIds(candidate.references)[0]),
-        )
-        .filter(Boolean),
-    ),
-  ].slice(0, 100)
-  if (wantedParents.length > 0) {
-    const rows = await env.DB.prepare(
-      `SELECT id, message_id, thread_key FROM messages
-       WHERE account_id = ?
-         AND lower(replace(replace(message_id, '<', ''), '>', '')) IN (SELECT value FROM json_each(?))`,
-    )
-      .bind(accountId, JSON.stringify(wantedParents))
-      .all<{ id: string; message_id: string | null; thread_key: string | null }>()
-    for (const row of rows.results) {
-      const normalized = normalizeMessageId(row.message_id)
-      if (normalized) {
-        relayParents.set(normalized, {
-          id: row.id,
-          threadKey: row.thread_key ?? null,
-          messageId: row.message_id,
-        })
-      }
-    }
-  }
-
-  const repairs = new Map<string, string>()
-  const relayRepairs = new Map<string, string>()
-  for (const candidate of candidates) {
-    const variants = variantsFor(candidate)
-    const parent = variants.map((variant) => parents.get(variant)).find(Boolean) ?? null
-    const legacyRoot =
-      parent && !parent.threadKey ? normalizeMessageId(parent.messageId) : null
-    if (parent && !parent.threadKey && legacyRoot) {
-      repairs.set(parent.stableKey, legacyRoot)
-    }
-    // Subject matching is the fallback for replies that lost their headers: it
-    // must not merge an unrelated message that shares a generic subject.
-    const subjectKey =
-      parent || !isReplySubject(candidate.subject)
-        ? null
-        : subjectKeys.get(normalizeSubject(candidate.subject)) ?? null
-    const relayParent = parent
-      ? null
-      : relayParents.get(
-          normalizeMessageId(candidate.inReplyTo) ||
-            normalizeMessageId(referenceIds(candidate.references)[0]),
-        ) ?? null
-    const relayRoot =
-      relayParent && !relayParent.threadKey ? normalizeMessageId(relayParent.messageId) : null
-    if (relayParent && !relayParent.threadKey && relayRoot) {
-      relayRepairs.set(relayParent.id, relayRoot)
-    }
-    keys.set(
-      candidate.id,
-      threadKeyFor({
-        messageId: candidate.messageId,
-        inReplyTo: candidate.inReplyTo,
-        references: candidate.references,
-        parentKey: parent?.threadKey ?? legacyRoot ?? relayParent?.threadKey ?? relayRoot ?? subjectKey,
-        fallback: candidate.stableKey,
-      }),
-    )
-  }
-
-  if (repairs.size > 0) {
-    await env.DB.batch(
-      [...repairs].map(([stableKey, key]) =>
-        env.DB.prepare(
-          'UPDATE imap_messages SET thread_key = ? WHERE account_id = ? AND stable_key = ? AND thread_key IS NULL',
-        ).bind(key, accountId, stableKey),
-      ),
-    )
-  }
-  if (relayRepairs.size > 0) {
-    await env.DB.batch(
-      [...relayRepairs].map(([id, key]) =>
-        env.DB.prepare('UPDATE messages SET thread_key = ? WHERE id = ? AND thread_key IS NULL').bind(
-          key,
-          id,
-        ),
-      ),
-    )
-  }
-  return keys
-}
-
-/**
- * Rows mirrored before threading existed have no key. Reading their headers (not
- * the bodies) is enough to place them, a few per sync run.
- */
-export async function backfillThreadKeys(
-  env: Env,
-  connection: ImapConnection,
-  account: AccountRow,
-  folder: Folder,
-  limit = 10,
-): Promise<number> {
-  const pending = await env.DB.prepare(
-    `SELECT id, uid, stable_key, message_id FROM imap_messages
-     WHERE account_id = ? AND folder = ? AND thread_key IS NULL
-     ORDER BY uid DESC LIMIT ?`,
-  )
-    .bind(account.id, folder, limit)
-    .all<{ id: string; uid: number; stable_key: string; message_id: string | null }>()
-  if (pending.results.length === 0) {
-    return 0
-  }
-  const headers = await connection.fetchHeaders(pending.results.map((row) => row.uid))
-  const byUid = new Map(headers.map((header) => [header.uid, header.header]))
-  const candidates: ThreadCandidate[] = []
-  for (const row of pending.results) {
-    const raw = byUid.get(row.uid)
-    if (!raw) {
-      continue
-    }
-    const email = await parseHeaders(raw)
-    candidates.push({
-      id: row.id,
-      stableKey: row.stable_key,
-      messageId: email.messageId ?? row.message_id,
-      inReplyTo: email.inReplyTo ?? null,
-      references: email.references ?? null,
-      subject: email.subject ?? null,
-    })
-  }
-  const keys = await resolveThreadKeys(env, account.id, candidates)
-  if (keys.size === 0) {
-    return 0
-  }
-  await env.DB.batch(
-    [...keys].map(([id, key]) =>
-      env.DB.prepare('UPDATE imap_messages SET thread_key = ? WHERE id = ? AND thread_key IS NULL').bind(
-        key,
-        id,
-      ),
-    ),
-  )
-  return keys.size
-}
-
 export async function runSyncChunk(
   env: Env,
   account: AccountRow,
@@ -1044,6 +474,7 @@ async function runSyncChunkLocked(
   const archiveBodies = Boolean(archiveStorage)
   const chunkSize = archiveBodies ? 8 : CHUNK_SIZE
   let archiveMore = false
+  let migrationPending = false
   let indexedSnippets = 0
   let aliased = 0
 
@@ -1117,10 +548,11 @@ async function runSyncChunkLocked(
       minUid = 0
       backfillDone = false
     } else {
-      await migrateLegacyMessageIds(env, account.id, folder, details.uidValidity)
+      const migration = await migrateLegacyMessageIds(env, account.id, folder, details.uidValidity)
+      migrationPending = migration.remaining
     }
 
-    if (backfillDone && shouldResumeBackfill(row, details.exists, row?.retention_pruned ?? 0)) {
+    if (backfillDone && shouldResumeBackfill(row, details.exists)) {
       const resumed = rewindBackfillWindow({ maxUid, minUid })
       console.log(
         `[sync] ${account.id}/${folder} resuming incomplete backfill mirror=${row?.synced ?? 0} total=${details.exists} minUid=${minUid}->${resumed.minUid}`,
@@ -1221,10 +653,26 @@ async function runSyncChunkLocked(
         })
       }
 
+      // Copies restored from the archive must not be archived again, deleted by
+      // delete_after_archive, or trigger notifications/forwards/auto-replies.
+      const restoredIds = await findRestoredMessageIds(
+        env,
+        account.id,
+        parsed.map((item) => item.row.message_id),
+      )
+      for (const item of parsed) {
+        const normalized = normalizeMessageId(item.row.message_id)
+        if (normalized && restoredIds.has(normalized)) {
+          item.row.restored_from_archive = 1
+        }
+      }
+
       let retentionSkipped = 0
       if (folder !== 'draft' && row?.retention_cutoff) {
         const cutoff = row.retention_cutoff
-        const kept = parsed.filter((item) => item.row.sent_at >= cutoff)
+        const kept = parsed.filter(
+          (item) => item.row.sent_at >= cutoff || Boolean(item.row.restored_from_archive),
+        )
         retentionSkipped = parsed.length - kept.length
         parsed.length = 0
         parsed.push(...kept)
@@ -1256,9 +704,9 @@ async function runSyncChunkLocked(
         await env.DB.batch(
           parsed.map((item) =>
             env.DB.prepare(
-              `INSERT INTO imap_messages (id, account_id, folder, uid, uid_validity, stable_key, message_id, thread_key, from_name, from_email, to_json, cc_json, bcc_json, aliases_json, aliases_checked, subject, snippet, sent_at, size, unread, has_attachments, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET uid_validity = excluded.uid_validity, stable_key = excluded.stable_key, message_id = excluded.message_id, thread_key = coalesce(excluded.thread_key, imap_messages.thread_key), from_name = excluded.from_name, from_email = excluded.from_email, to_json = excluded.to_json, cc_json = excluded.cc_json, bcc_json = excluded.bcc_json, aliases_json = excluded.aliases_json, aliases_checked = 1, subject = excluded.subject, snippet = excluded.snippet, sent_at = excluded.sent_at, size = excluded.size, unread = excluded.unread, has_attachments = excluded.has_attachments, updated_at = excluded.updated_at`,
+              `INSERT INTO imap_messages (id, account_id, folder, uid, uid_validity, stable_key, message_id, thread_key, from_name, from_email, to_json, cc_json, bcc_json, aliases_json, aliases_checked, subject, snippet, sent_at, size, unread, has_attachments, restored_from_archive, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET uid_validity = excluded.uid_validity, stable_key = excluded.stable_key, message_id = excluded.message_id, thread_key = coalesce(excluded.thread_key, imap_messages.thread_key), from_name = excluded.from_name, from_email = excluded.from_email, to_json = excluded.to_json, cc_json = excluded.cc_json, bcc_json = excluded.bcc_json, aliases_json = excluded.aliases_json, aliases_checked = 1, subject = excluded.subject, snippet = excluded.snippet, sent_at = excluded.sent_at, size = excluded.size, unread = excluded.unread, has_attachments = excluded.has_attachments, restored_from_archive = CASE WHEN excluded.restored_from_archive = 1 THEN 1 ELSE imap_messages.restored_from_archive END, updated_at = excluded.updated_at`,
             ).bind(
               item.row.id,
               item.row.account_id,
@@ -1281,6 +729,7 @@ async function runSyncChunkLocked(
               item.row.size,
               item.row.unread,
               item.row.has_attachments,
+              item.row.restored_from_archive ?? 0,
               item.row.created_at,
               item.row.updated_at,
             ),
@@ -1306,6 +755,9 @@ async function runSyncChunkLocked(
             // Queued rather than sent here: the durable queue retries a failure
             // and never repeats a possibly-delivered reply.
             for (const item of parsed) {
+              if (item.row.restored_from_archive) {
+                continue
+              }
               await enqueueAutomationTask(env, {
                 accountId: account.id,
                 messageId: item.id,
@@ -1323,6 +775,9 @@ async function runSyncChunkLocked(
         for (const [index, item] of parsed.entries()) {
           if (index > 0 && index % 4 === 0) {
             await renewSyncLock(env, account.id, folder, lock)
+          }
+          if (item.row.restored_from_archive) {
+            continue
           }
           try {
             const bytes = await connection.fetchFull(item.header.uid)
@@ -1365,7 +820,7 @@ async function runSyncChunkLocked(
     if (archiveStorage) {
       await renewSyncLock(env, account.id, folder, lock)
       const pending = await env.DB.prepare(
-        'SELECT id, uid FROM imap_messages WHERE account_id = ? AND folder = ? AND archived = 0 ORDER BY uid ASC LIMIT ?',
+        'SELECT id, uid FROM imap_messages WHERE account_id = ? AND folder = ? AND archived = 0 AND restored_from_archive = 0 ORDER BY uid ASC LIMIT ?',
       )
         .bind(account.id, folder, chunkSize)
         .all<{ id: string; uid: number }>()
@@ -1407,7 +862,7 @@ async function runSyncChunkLocked(
       }
       await reapplyFilters(env, account, indexedIds)
       const remaining = await env.DB.prepare(
-        'SELECT COUNT(*) AS count FROM imap_messages WHERE account_id = ? AND folder = ? AND archived = 0',
+        'SELECT COUNT(*) AS count FROM imap_messages WHERE account_id = ? AND folder = ? AND archived = 0 AND restored_from_archive = 0',
       )
         .bind(account.id, folder)
         .first<{ count: number }>()
@@ -1468,7 +923,7 @@ async function runSyncChunkLocked(
       hasNew = (await connection.searchAll()).some((uid) => uid > maxUid)
     }
 
-    const hasMore = hasNew || hasOlder || archiveMore
+    const hasMore = hasNew || hasOlder || archiveMore || migrationPending
 
     let synced = await countMessages(env, account.id, folder)
     if (!hasMore) {
@@ -1501,6 +956,18 @@ async function runSyncChunkLocked(
       synced,
       lastSyncedAt: new Date().toISOString(),
     })
+    // Reconciliation: once a backfill is complete, the current gap between the
+    // provider count and the mirror is exactly the set of messages excluded by
+    // retention (pruneFolder already removed rows deleted on the provider). A
+    // cumulative counter drifts when previously excluded mail is deleted on
+    // the provider, so refresh it from the reconciled gap.
+    if (!hasMore && backfillDone && row?.retention_cutoff) {
+      await env.DB.prepare(
+        'UPDATE imap_sync SET retention_pruned = ? WHERE account_id = ? AND folder = ?',
+      )
+        .bind(reconciledRetentionPruned(details.exists, synced), account.id, folder)
+        .run()
+    }
 
     // Seed the automation cursor as soon as the folder is established, not on
     // the first cron run: otherwise a message that arrives between the initial
@@ -1529,19 +996,3 @@ async function runSyncChunkLocked(
   }
 }
 
-/** Bodies already copied to R2/Drive for this folder. */
-async function countArchived(env: Env, accountId: string, folder: Folder): Promise<number> {
-  try {
-    const row = await env.DB.prepare(
-      'SELECT COUNT(*) AS count FROM imap_messages WHERE account_id = ? AND folder = ? AND archived = 1',
-    )
-      .bind(accountId, folder)
-      .first<{ count: number }>()
-    return row?.count ?? 0
-  } catch (error) {
-    if (isSchemaError(error)) {
-      return 0
-    }
-    throw error
-  }
-}

@@ -2,6 +2,7 @@ import { getAccountRow, listAccountRows } from '../../_lib/db'
 import type { Env } from '../../_lib/env'
 import { fail, json } from '../../_lib/http'
 import { clampPageSize, decodePageCursor, encodePageCursor } from '../../../shared/paging'
+import { isSchemaError, schemaOutdated } from '../../_lib/schema'
 
 interface ArchivedRow {
   id: string
@@ -52,9 +53,14 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     )
       .bind(...params)
       .all<ArchivedRow>()
-  } catch {
-    // A database older than migration 037 has no archive index yet.
-    return json({ entries: [], nextCursor: null })
+  } catch (error) {
+    // A missing table/column means the schema is not migrated: say so instead
+    // of presenting an empty archive, which would look like data loss. Other
+    // database errors propagate as a real server error.
+    if (isSchemaError(error)) {
+      return schemaOutdated(error)
+    }
+    throw error
   }
   const pageRows = rows.results.slice(0, limit)
   const last = pageRows[pageRows.length - 1]

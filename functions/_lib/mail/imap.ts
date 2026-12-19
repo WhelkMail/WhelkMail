@@ -10,6 +10,11 @@ import {
   type ImapSecurity,
 } from '../imap/client'
 import { getMailCredentials } from './credentials'
+import {
+  AppendIdentificationError,
+  UidValidityChangedError,
+  UidValidityUnverifiedError,
+} from './errors'
 
 function configOf(account: AccountRow): ImapConfig {
   if (!account.imap_host || !account.imap_port || !account.imap_security) {
@@ -215,13 +220,14 @@ function folderCandidates(preferred: string, kind: 'sent' | 'draft'): string[] {
 
 interface AppendTarget {
   folder: string
-  uid: number | null
-  uidValidity: number | null
+  uid: number
+  uidValidity: number
+  messageId: string
 }
 
 interface AppendBaseline {
-  uidValidity: number | null
-  uidNext: number | null
+  uidValidity: number
+  uidNext: number
 }
 
 function headerMessageId(message: Uint8Array): string | null {
@@ -239,12 +245,43 @@ function headerMessageId(message: Uint8Array): string | null {
   return value.replace(/^<|>$/g, '')
 }
 
+/**
+ * Return MIME bytes carrying a Message-ID and its value.
+ *
+ * A unique Message-ID is the identifier used to find the appended copy when
+ * the server has no UIDPLUS; generating one when a raw payload lacks it makes
+ * every append identifiable without ever guessing a UID. The header is added
+ * to the bytes actually appended, so the mailbox copy carries it too.
+ */
+export function ensureMessageId(message: Uint8Array): { bytes: Uint8Array; messageId: string } {
+  const existing = headerMessageId(message)
+  if (existing) {
+    return { bytes: message, messageId: existing }
+  }
+  const messageId = `whelkmail-${crypto.randomUUID()}@whelkmail.local`
+  const header = new TextEncoder().encode(`Message-ID: <${messageId}>\r\n`)
+  const bytes = new Uint8Array(header.byteLength + message.byteLength)
+  bytes.set(header, 0)
+  bytes.set(message, header.byteLength)
+  return { bytes, messageId }
+}
+
 async function readAppendBaseline(
   connection: ImapConnection,
   folder: string,
 ): Promise<AppendBaseline | null> {
   try {
     const details = await connection.selectWithDetails(folder)
+    if (
+      typeof details.uidValidity !== 'number' ||
+      !Number.isInteger(details.uidValidity) ||
+      details.uidValidity <= 0 ||
+      typeof details.uidNext !== 'number' ||
+      !Number.isInteger(details.uidNext) ||
+      details.uidNext <= 0
+    ) {
+      return null
+    }
     return { uidValidity: details.uidValidity, uidNext: details.uidNext }
   } catch {
     return null
@@ -252,46 +289,99 @@ async function readAppendBaseline(
 }
 
 /**
- * Servers without UIDPLUS do not return APPENDUID. Never guess the UID from
- * `uidNext - 1` or from the highest existing UID: another client appending to
- * the same folder at the same time would make WhelkMail edit or delete the
- * wrong message. Look instead for the unique identifier we just appended (its
- * Message-ID, or a single new UID above the pre-append UIDNEXT) and refuse the
- * operation when the answer is ambiguous.
+ * Identify an appended message without APPENDUID.
+ *
+ * The Message-ID must match exactly one message in the new UID range (UIDs at
+ * or above the pre-append UIDNEXT). If the server cannot show a unique match,
+ * throw AppendIdentificationError: the APPEND did succeed, but the copy's UID
+ * is unknown and must never be guessed for a later edit or delete. UIDVALIDITY
+ * is also re-checked against the pre-append baseline.
  */
 export async function resolveAppendedUid(
   connection: ImapConnection,
   folder: string,
-  message: Uint8Array,
+  messageId: string,
   baseline: AppendBaseline | null,
-): Promise<{ uid: number; uidValidity: number | null }> {
-  const details = await connection.selectWithDetails(folder)
-  const uidValidity = details.uidValidity ?? baseline?.uidValidity ?? null
-  const uidNext = baseline?.uidNext ?? null
-  const after = (uids: number[]): number[] =>
-    uidNext ? uids.filter((uid) => uid >= uidNext) : uids
+  after?: { uidValidity: number | null },
+): Promise<{ uid: number; uidValidity: number }> {
+  if (!baseline) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but the folder state was not read before appending; refusing to guess the new UID',
+    )
+  }
+  const details = after ?? (await connection.selectWithDetails(folder))
+  if (details.uidValidity !== baseline.uidValidity) {
+    throw new UidValidityChangedError(folder, baseline.uidValidity, details.uidValidity)
+  }
+  if (!messageId) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but the appended message has no Message-ID to identify it',
+    )
+  }
+  const matches = (await connection.searchHeader('Message-ID', messageId)).filter(
+    (uid) => uid >= baseline.uidNext,
+  )
+  if (matches.length === 0) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but the server did not return APPENDUID and the appended message could not be found by Message-ID',
+    )
+  }
+  if (matches.length > 1) {
+    throw new AppendIdentificationError(
+      'APPEND succeeded, but the server did not return APPENDUID and multiple messages match the appended Message-ID',
+    )
+  }
+  return { uid: matches[0], uidValidity: baseline.uidValidity }
+}
 
-  const messageId = headerMessageId(message)
-  if (messageId) {
-    const matches = after(await connection.searchHeader('Message-ID', messageId))
-    if (matches.length === 1) {
-      return { uid: matches[0], uidValidity }
+async function finalizeAppend(
+  connection: ImapConnection,
+  folder: string,
+  prepared: { bytes: Uint8Array; messageId: string },
+  baseline: AppendBaseline,
+  result: { uid: number | null; uidValidity: number | null },
+): Promise<AppendTarget> {
+  let details: { uidValidity: number | null }
+  try {
+    details = await connection.selectWithDetails(folder)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new AppendIdentificationError(
+      `APPEND succeeded in "${folder}", but its UIDVALIDITY could not be checked after the append (${detail}); refusing to use a guessed UID`,
+    )
+  }
+  if (details.uidValidity !== baseline.uidValidity) {
+    throw new UidValidityChangedError(folder, baseline.uidValidity, details.uidValidity)
+  }
+  if (result.uid !== null) {
+    if (result.uidValidity !== null && result.uidValidity !== baseline.uidValidity) {
+      throw new UidValidityChangedError(folder, baseline.uidValidity, result.uidValidity)
     }
-    if (matches.length > 1) {
-      throw new ImapError(
-        'APPEND succeeded, but its UID could not be identified safely: multiple messages share the same Message-ID',
+    if (result.uid < baseline.uidNext) {
+      throw new AppendIdentificationError(
+        `APPEND succeeded in "${folder}", but the server returned UID ${result.uid} below the pre-append UIDNEXT ${baseline.uidNext}`,
       )
     }
-  }
-  if (uidNext) {
-    const candidates = after(await connection.searchUids(`${uidNext}:*`))
-    if (candidates.length === 1) {
-      return { uid: candidates[0], uidValidity }
+    return {
+      folder,
+      uid: result.uid,
+      uidValidity: baseline.uidValidity,
+      messageId: prepared.messageId,
     }
   }
-  throw new ImapError(
-    'APPEND succeeded, but the server did not return APPENDUID and the new message could not be identified safely; refusing to use a guessed UID',
+  const resolved = await resolveAppendedUid(
+    connection,
+    folder,
+    prepared.messageId,
+    baseline,
+    details,
   )
+  return {
+    folder,
+    uid: resolved.uid,
+    uidValidity: resolved.uidValidity,
+    messageId: prepared.messageId,
+  }
 }
 
 async function appendWithCreate(
@@ -302,24 +392,26 @@ async function appendWithCreate(
   kind: 'sent' | 'draft',
 ): Promise<AppendTarget> {
   let lastError: unknown = null
+  const prepared = ensureMessageId(message)
   for (const folder of folderCandidates(preferred, kind)) {
-    try {
-      const baseline = await readAppendBaseline(connection, folder)
-      const result = await connection.append(folder, message, flags)
-      if (result.uid) {
-        const uidValidity =
-          result.uidValidity ??
-          baseline?.uidValidity ??
-          (await connection.selectWithDetails(folder)).uidValidity
-        return { folder, uid: result.uid, uidValidity }
+    let baseline = await readAppendBaseline(connection, folder)
+    if (!baseline) {
+      try {
+        await connection.create(folder)
+      } catch {
+        // It may already exist or the server may not allow CREATE; retry anyway.
       }
-      const resolved = await resolveAppendedUid(connection, folder, message, baseline)
-      return { folder, uid: resolved.uid, uidValidity: resolved.uidValidity }
+      baseline = await readAppendBaseline(connection, folder)
+    }
+    if (!baseline) {
+      lastError = new ImapError(`Cannot read UIDVALIDITY/UIDNEXT of "${folder}" before APPEND`)
+      continue
+    }
+    let result: { uid: number | null; uidValidity: number | null }
+    try {
+      result = await connection.append(folder, prepared.bytes, flags)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
-      if (error instanceof ImapError && /could not be identified|APPEND succeeded/i.test(detail)) {
-        throw error
-      }
       if (!MISSING_FOLDER.test(detail)) {
         throw error
       }
@@ -329,29 +421,15 @@ async function appendWithCreate(
       } catch {
         // It may already exist or the server may not allow CREATE; retry anyway.
       }
-      try {
-        const baseline = await readAppendBaseline(connection, folder)
-        const result = await connection.append(folder, message, flags)
-        if (result.uid) {
-          const uidValidity =
-            result.uidValidity ??
-            baseline?.uidValidity ??
-            (await connection.selectWithDetails(folder)).uidValidity
-          return { folder, uid: result.uid, uidValidity }
-        }
-        const resolved = await resolveAppendedUid(connection, folder, message, baseline)
-        return { folder, uid: resolved.uid, uidValidity: resolved.uidValidity }
-      } catch (retryError) {
-        const retryDetail = retryError instanceof Error ? retryError.message : String(retryError)
-        if (retryError instanceof ImapError && /could not be identified|APPEND succeeded/i.test(retryDetail)) {
-          throw retryError
-        }
-        if (!MISSING_FOLDER.test(retryDetail)) {
-          throw retryError
-        }
-        lastError = retryError
+      baseline = await readAppendBaseline(connection, folder)
+      if (!baseline) {
+        throw new ImapError(`Cannot read UIDVALIDITY/UIDNEXT of "${folder}" before APPEND`)
       }
+      result = await connection.append(folder, prepared.bytes, flags)
     }
+    // The APPEND succeeded: never retry another candidate folder (that would
+    // create a duplicate). Fail with the precise error instead.
+    return finalizeAppend(connection, folder, prepared, baseline, result)
   }
   let available = ''
   try {
@@ -376,31 +454,22 @@ async function appendWithCreate(
  * UIDs, the same UID belongs to another message: the operation must stop and
  * let the next sync rebuild the mirror instead of acting on the wrong mail.
  */
-export class UidValidityChangedError extends Error {
-  readonly code = 'uidvalidity_changed'
-  readonly expected: number | null
-  readonly actual: number | null
-
-  constructor(folder: string, expected: number | null, actual: number | null) {
-    super(
-      `UIDVALIDITY of folder "${folder}" changed (expected ${expected ?? 'unknown'}, server reported ${actual ?? 'none'}); run a new sync before retrying`,
-    )
-    this.expected = expected
-    this.actual = actual
-  }
-}
+export { UidValidityChangedError } from './errors'
 
 export async function selectVerified(
   connection: ImapConnection,
   folder: string,
   expectedUidValidity?: number | null,
 ): Promise<{ uidValidity: number | null; uidNext: number | null; exists: number | null }> {
-  const details = await connection.selectWithDetails(folder)
   if (
-    expectedUidValidity !== null &&
-    expectedUidValidity !== undefined &&
-    details.uidValidity !== expectedUidValidity
+    typeof expectedUidValidity !== 'number' ||
+    !Number.isInteger(expectedUidValidity) ||
+    expectedUidValidity <= 0
   ) {
+    throw new UidValidityUnverifiedError(folder)
+  }
+  const details = await connection.selectWithDetails(folder)
+  if (details.uidValidity !== expectedUidValidity) {
     throw new UidValidityChangedError(folder, expectedUidValidity, details.uidValidity)
   }
   return details
@@ -659,13 +728,10 @@ export async function appendToSent(
   env: Env,
   account: AccountRow,
   message: Uint8Array,
-): Promise<{ folder: string; uid: number; uidValidity: number | null }> {
+): Promise<{ folder: string; uid: number; uidValidity: number }> {
   return withImap(env, account, async (connection) => {
     const folder = await resolveSentFolder(connection, account, env)
     const result = await appendWithCreate(connection, folder, message, '(\\Seen)', 'sent')
-    if (!result.uid) {
-      throw new Error('Message not found after APPEND')
-    }
     return { folder: result.folder, uid: result.uid, uidValidity: result.uidValidity }
   })
 }
@@ -674,13 +740,10 @@ export async function saveDraft(
   env: Env,
   account: AccountRow,
   message: Uint8Array,
-): Promise<{ folder: string; uid: number; uidValidity: number | null }> {
+): Promise<{ folder: string; uid: number; uidValidity: number }> {
   return withImap(env, account, async (connection) => {
     const folder = await resolveDraftsFolder(connection, account, env)
     const result = await appendWithCreate(connection, folder, message, '(\\Draft \\Seen)', 'draft')
-    if (!result.uid) {
-      throw new Error('Message not found after APPEND')
-    }
     return { folder: result.folder, uid: result.uid, uidValidity: result.uidValidity }
   })
 }
@@ -693,11 +756,12 @@ export async function saveDraft(
 export async function appendMessageToFolder(
   env: Env,
   account: AccountRow,
-  folderName: string,
+  folder: Folder,
   message: Uint8Array,
 ): Promise<void> {
   await withImap(env, account, async (connection) => {
-    await connection.append(folderName, message, '(\\Seen)')
+    const target = await targetFolder(env, connection, account, folder)
+    await connection.append(target, message, '(\\Seen)')
   })
 }
 

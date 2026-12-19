@@ -110,6 +110,24 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       }
       await queueSync(context.env, account, 'draft', (promise) => context.waitUntil(promise)).catch(() => undefined)
     } catch (error) {
+      const code =
+        error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+      if (code === 'append_uid_unknown') {
+        return fail(
+          'The draft was appended to the mailbox, but its UID could not be identified safely',
+          502,
+          error instanceof Error ? error.message : undefined,
+          'append_uid_unknown',
+        )
+      }
+      if (code === 'uidvalidity_changed' || code === 'uidvalidity_unverified') {
+        return fail(
+          error instanceof Error ? error.message : 'Folder UIDVALIDITY could not be verified',
+          409,
+          undefined,
+          code,
+        )
+      }
       return fail(
         'Saving the draft failed',
         502,
@@ -139,12 +157,17 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
   let storageDriver: 'drive' | 'r2' | 'imap' = account.storage_driver === 'r2' ? 'r2' : 'drive'
   let rescuedWith: 'drive' | 'r2' | null = null
   let appendError: string | null = null
+  let appendedUnidentified = false
   if (copyTarget) {
     storageDriver = 'imap'
     try {
       storageKey = await storeCopyInMailbox(context.env, copyTarget, mime, 'draft')
     } catch (error) {
       appendError = error instanceof Error ? error.message : 'IMAP error'
+      appendedUnidentified =
+        error !== null &&
+        typeof error === 'object' &&
+        (error as { code?: unknown }).code === 'append_uid_unknown'
       // Losing the draft because the mailbox rejected the APPEND would throw away
       // what the user typed: fall back to object storage when the deployment has
       // any, and record that driver on the row.
@@ -198,9 +221,13 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
   if (existing) {
     if (existing.storage_key && existing.storage_key !== storageKey) {
-      await removeStoredCopy(context.env, account, existing.storage_driver, existing.storage_key).catch(
-        () => undefined,
-      )
+      await removeStoredCopy(
+        context.env,
+        account,
+        existing.storage_driver,
+        existing.storage_key,
+        existing.folder as 'sent' | 'draft',
+      ).catch(() => undefined)
     }
     await context.env.DB.prepare(
       'UPDATE messages SET to_json = ?, cc_json = ?, bcc_json = ?, subject = ?, snippet = ?, body_text = ?, body_html = ?, sent_at = ?, size = ?, storage_driver = ?, storage_key = ?, attachments_json = ?, thread_key = ?, status = ?, folder = ? WHERE id = ?',
@@ -270,7 +297,9 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     draftId: `r_${relayId}`,
     ...(rescuedWith
       ? {
-          warning: `The draft was saved to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'} because ${copyTarget?.email ?? 'the mailbox'} rejected the copy (${appendError ?? 'IMAP error'}). It is not in that mailbox.`,
+          warning: appendedUnidentified
+            ? `The draft was appended to ${copyTarget?.email ?? 'the mailbox'}, but its UID could not be identified safely (${appendError ?? 'IMAP error'}). An accessible copy was saved to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'}; check the mailbox for a duplicate draft.`
+            : `The draft was saved to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'} because ${copyTarget?.email ?? 'the mailbox'} rejected the copy (${appendError ?? 'IMAP error'}). It is not in that mailbox.`,
         }
       : {}),
   })

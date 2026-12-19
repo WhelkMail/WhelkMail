@@ -94,16 +94,21 @@ export function responseForError(error: unknown): Response | null {
       'schema_outdated',
     )
   }
-  if (
-    error &&
-    typeof error === 'object' &&
-    (error as { code?: unknown }).code === 'uidvalidity_changed'
-  ) {
+  const code =
+    error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+  if (code === 'uidvalidity_changed' || code === 'uidvalidity_unverified') {
     const message =
       error instanceof Error
         ? error.message
-        : 'Folder UIDVALIDITY changed; run a new sync before retrying'
-    return fail(message, 409, undefined, 'uidvalidity_changed')
+        : 'Folder UIDVALIDITY could not be verified; run a new sync before retrying'
+    return fail(message, 409, undefined, code)
+  }
+  if (code === 'append_uid_unknown') {
+    const message =
+      error instanceof Error
+        ? error.message
+        : 'The message was appended, but its UID could not be identified safely'
+    return fail(message, 502, undefined, 'append_uid_unknown')
   }
   return null
 }

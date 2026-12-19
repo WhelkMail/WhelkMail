@@ -460,8 +460,11 @@ export const api = {
     const query = params.toString()
     return request(`/api/archive${query ? `?${query}` : ''}`)
   },
-  restoreArchive(id: string): Promise<{ ok: boolean }> {
-    return request(`/api/archive/${encodeURIComponent(id)}/restore`, { method: 'POST' })
+  restoreArchive(id: string, folder?: string): Promise<{ ok: boolean }> {
+    return request(`/api/archive/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+      body: folder ? JSON.stringify({ folder }) : undefined,
+    })
   },
   rawUrl(id: string): string {
     return `/api/messages/${encodeURIComponent(id)}/raw`

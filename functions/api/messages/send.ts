@@ -360,6 +360,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
         )
       } catch (error) {
         const detail = error instanceof Error ? error.message : 'IMAP error'
+        const appendedUnidentified =
+          error !== null &&
+          typeof error === 'object' &&
+          (error as { code?: unknown }).code === 'append_uid_unknown'
         // The message already left: keep the MIME somewhere instead of losing
         // attachments and the raw view.
         let rescuedWith: 'drive' | 'r2' | null = null
@@ -376,7 +380,9 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
           }
         }
         warning = rescuedWith
-          ? `Message sent, but the copy in ${copyTarget.sent_folder || 'Sent'} of ${copyTarget.email} wasn't saved (${detail}). The message was archived to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'} instead.`
+          ? appendedUnidentified
+            ? `Message sent. The copy was appended to ${copyTarget.sent_folder || 'Sent'} of ${copyTarget.email}, but its UID could not be identified safely (${detail}). An accessible copy was saved to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'}; check the mailbox for a duplicate sent copy.`
+            : `Message sent, but the copy in ${copyTarget.sent_folder || 'Sent'} of ${copyTarget.email} wasn't saved (${detail}). The message was archived to ${rescuedWith === 'r2' ? 'R2' : 'Google Drive'} instead.`
           : `Message sent, but the copy in ${copyTarget.sent_folder || 'Sent'} of ${copyTarget.email} wasn't saved: ${detail}`
       }
     }

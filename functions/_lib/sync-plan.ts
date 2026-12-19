@@ -38,7 +38,6 @@ export function shouldResetOnUidValidity(
 export function shouldResumeBackfill(
   row: SyncRowLike | null | undefined,
   remoteExists: number | null | undefined,
-  excluded = 0,
 ): boolean {
   if (!row || !row.backfill_done) {
     return false
@@ -49,7 +48,7 @@ export function shouldResumeBackfill(
   // Rows deliberately removed by metadata retention are still on the provider:
   // counting them with the mirror stops a retention run from looking like an
   // interrupted backfill and re-downloading the same metadata forever.
-  const ignored = Math.max(0, excluded) + Math.max(0, row.retention_pruned ?? 0)
+  const ignored = Math.max(0, row.retention_pruned ?? 0)
   return row.synced + ignored < remoteExists
 }
 
@@ -153,3 +152,21 @@ export function rewindBackfillWindow(window: SyncWindow): SyncWindow {
 export const SNIPPET_BATCH = 4
 /** Bodies above this size are opened rarely enough to skip eager indexing. */
 export const MAX_INDEXED_BODY_BYTES = 512 * 1024
+
+/**
+ * Refresh the retention-excluded counter from a reconciled folder.
+ *
+ * After a complete backfill and prune, the gap between the provider count and
+ * the mirror is exactly the set of messages kept out by retention. Recomputing
+ * it (instead of accumulating forever) keeps the count correct when previously
+ * excluded messages are later deleted on the provider.
+ */
+export function reconciledRetentionPruned(
+  remoteExists: number | null | undefined,
+  synced: number,
+): number {
+  if (remoteExists === null || remoteExists === undefined) {
+    return 0
+  }
+  return Math.max(0, remoteExists - synced)
+}

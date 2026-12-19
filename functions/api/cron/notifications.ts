@@ -132,6 +132,7 @@ export async function runScheduledTasks(
         continue
       }
       const visit = async (row: ImapMessageRow): Promise<void> => {
+        const restoredFromArchive = Boolean(row.restored_from_archive)
         const summary = imapMessageSummary(row, account)
         const existingLabels = await env.DB.prepare(
           'SELECT label_id FROM message_labels WHERE message_id = ?',
@@ -140,8 +141,18 @@ export async function runScheduledTasks(
           .all<{ label_id: string }>()
         summary.labelIds = existingLabels.results.map((item) => item.label_id)
         // Filters run on every folder: the automatic account label is a filter
-        // too, so sent, drafts and trash are labelled like the inbox.
-        const forwards = await applyFilters(env, account.id, [summary], { markDeferred: true })
+        // too, so sent, drafts and trash are labelled like the inbox. A message
+        // restored from the archive is not new mail: keep labels, skip every
+        // outbound side effect (forward, auto-reply, delete, notification).
+        const forwards = await applyFilters(
+          env,
+          account.id,
+          [summary],
+          restoredFromArchive ? {} : { markDeferred: true },
+        )
+        if (restoredFromArchive) {
+          return
+        }
 
         // Labelling runs everywhere; the side effects that send externally go
         // through the durable queue so a failure is retried with backoff and a
@@ -219,7 +230,7 @@ export async function runScheduledTasks(
       const pending = await env.DB.prepare(
         `SELECT m.* FROM imap_messages m
          LEFT JOIN deletion_log d ON d.message_id = m.id AND d.status = 'done'
-         WHERE m.account_id = ? AND m.folder = 'inbox' AND m.archived = 1 AND m.archive_key IS NOT NULL AND d.id IS NULL
+         WHERE m.account_id = ? AND m.folder = 'inbox' AND m.archived = 1 AND m.archive_key IS NOT NULL AND m.restored_from_archive = 0 AND d.id IS NULL
          ORDER BY m.uid ASC LIMIT 10`,
       )
         .bind(account.id)
