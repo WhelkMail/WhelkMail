@@ -1,12 +1,12 @@
 # WhelkMail on Docker (Node + built-in SQLite + optional S3/MinIO).
-FROM node:24-alpine AS build
+FROM node:25-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build:all
 
-FROM node:24-alpine AS runtime
+FROM node:25-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 RUN addgroup -S whelkmail && adduser -S whelkmail -G whelkmail \
