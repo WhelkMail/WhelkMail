@@ -27,7 +27,9 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   const emailById = new Map(accounts.map((account) => [account.id, account.email]))
   const syncRows = await env.DB.prepare(
     `SELECT account_id, folder, status, error, total, synced, last_synced_at, retention_pruned, retention_cutoff
-       FROM imap_sync ORDER BY account_id, folder`,
+       FROM imap_sync
+      WHERE account_id IN (SELECT id FROM accounts WHERE kind = 'imap')
+      ORDER BY account_id, folder`,
   )
     .all<{
       account_id: string

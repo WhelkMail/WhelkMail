@@ -15,6 +15,7 @@ import { fail, json } from '../../_lib/http'
 import { pushConfigured, sendWebPush, type PushSubscriptionRecord } from '../../_lib/push'
 import { cleanupExpiredSyncLocks } from '../../_lib/sync-locks'
 import {
+  cleanupOrphanSyncRows,
   imapMessageSummary,
   markSyncError,
   runSyncChunk,
@@ -60,6 +61,11 @@ export async function runScheduledTasks(
     : { results: [] as PushSubscriptionRecord[] }
   const notify = canNotify && subscriptions.results.length > 0
 
+  await cleanupOrphanSyncRows(env).catch((error) => {
+    console.error(
+      `[cron] could not clean orphan sync rows: ${error instanceof Error ? error.message : error}`,
+    )
+  })
   const prefRows = await env.DB.prepare('SELECT * FROM push_prefs').all<PushPrefsRow>()
   const prefs = new Map(prefRows.results.map((row) => [row.account_id, row]))
   const accounts = await listAccountRows(env)

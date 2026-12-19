@@ -106,7 +106,10 @@ export function DiagnosticsPanel() {
                 <tbody>
                   {data.accounts.map((account) => (
                     <tr key={account.id} className="border-t border-line/70">
-                      <td className="py-1 pr-3">{account.email}</td>
+                      <td className="py-1 pr-3">
+                        {account.email}{' '}
+                        <span className="text-muted">({account.kind})</span>
+                      </td>
                       <td className="py-1 pr-3">
                         {account.connected
                           ? t('diagnostics.connected')

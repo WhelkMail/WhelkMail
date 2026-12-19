@@ -14,6 +14,7 @@ import {
 import { backfillSnippets, reapplyFilters } from './sync-content'
 import { countArchived, removeArchiveObjects, type ArchiveRow } from './sync-archive'
 import type { Env } from './env'
+import { isSchemaError } from './schema'
 import type { PageCursor } from '../../shared/paging'
 import type { ImapConnection, ImapHeader } from './imap/client'
 import { MISSING_FOLDER, withImap, resolveFolderName } from './mail/imap'
@@ -238,6 +239,28 @@ async function upsertSyncState(
     .run()
 }
 
+/**
+ * Remove sync state that cannot belong to a live IMAP mailbox: rows of deleted
+ * accounts and rows of relay (send-only) accounts. Leftovers from older
+ * versions otherwise appear as permanent sync errors in diagnostics.
+ */
+export async function cleanupOrphanSyncRows(env: Env): Promise<void> {
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        'DELETE FROM imap_sync WHERE account_id NOT IN (SELECT id FROM accounts)',
+      ),
+      env.DB.prepare(
+        "DELETE FROM imap_sync WHERE account_id IN (SELECT id FROM accounts WHERE kind <> 'imap')",
+      ),
+    ])
+  } catch (error) {
+    if (!isSchemaError(error)) {
+      throw error
+    }
+  }
+}
+
 export async function invalidateSync(
   env: Env,
   accountId: string,
@@ -256,6 +279,12 @@ export async function queueSync(
   folder: Folder,
   waitUntil: (promise: Promise<unknown>) => void,
 ): Promise<void> {
+  // Relay accounts have no IMAP mailbox: queueing a sync for one used to create
+  // a failed imap_sync row ("Password is not configured") and a bogus error in
+  // diagnostics. Nothing to do for them.
+  if (account.kind !== 'imap') {
+    return
+  }
   await invalidateSync(env, account.id, folder).catch(() => undefined)
   waitUntil(
     runSyncChunk(env, account, folder).catch(async (error) => {
