@@ -11,11 +11,16 @@ import { imapMessageId } from '../functions/_lib/mail/ids'
 
 const mocks = vi.hoisted(() => ({
   appendMessageToFolder: vi.fn(),
+  findRestoredCopyInFolder: vi.fn(),
 }))
 
 vi.mock('../functions/_lib/mail/imap', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../functions/_lib/mail/imap')>()
-  return { ...actual, appendMessageToFolder: mocks.appendMessageToFolder }
+  return {
+    ...actual,
+    appendMessageToFolder: mocks.appendMessageToFolder,
+    findRestoredCopyInFolder: mocks.findRestoredCopyInFolder,
+  }
 })
 
 import { onRequestPost as restoreArchive } from '../functions/api/archive/[id]/restore'
@@ -49,6 +54,8 @@ beforeEach(() => {
   objects.clear()
   mocks.appendMessageToFolder.mockReset()
   mocks.appendMessageToFolder.mockResolvedValue(undefined)
+  mocks.findRestoredCopyInFolder.mockReset()
+  mocks.findRestoredCopyInFolder.mockResolvedValue(false)
   database = openSqlite(':memory:')
   migrateSqlite(database, process.cwd())
   env = makeEnv()
@@ -101,10 +108,14 @@ function archiveRow(id: string): {
   restored_at: string | null
   restored_rfc_message_id: string | null
   restore_started_at: string | null
+  restore_token: string | null
+  restore_folder: string | null
 } {
   return database
     .prepare(
-      'SELECT status, restored_at, restored_rfc_message_id, restore_started_at FROM archived_messages WHERE id = ?',
+      `SELECT status, restored_at, restored_rfc_message_id, restore_started_at,
+              restore_token, restore_folder
+         FROM archived_messages WHERE id = ?`,
     )
     .bind(id)
     .executeSync<{
@@ -112,6 +123,8 @@ function archiveRow(id: string): {
       restored_at: string | null
       restored_rfc_message_id: string | null
       restore_started_at: string | null
+      restore_token: string | null
+      restore_folder: string | null
     }>().results[0]
 }
 
@@ -130,11 +143,15 @@ describe('archive restore', () => {
       Uint8Array,
     ]
     expect(folder).toBe('inbox')
-    expect(new TextDecoder().decode(bytes)).toContain('Message-ID: <original@example.com>')
+    const decoded = new TextDecoder().decode(bytes)
+    expect(decoded).toContain('Message-ID: <original@example.com>')
     const row = archiveRow('arch1')
     expect(row.status).toBe('restored')
     expect(row.restored_rfc_message_id).toBe('original@example.com')
     expect(row.restored_at).not.toBeNull()
+    expect(row.restore_token).toBeTruthy()
+    expect(row.restore_folder).toBe('inbox')
+    expect(decoded).toContain(`X-WhelkMail-Restore: ${row.restore_token}`)
 
     const second = await callRestore('arch1')
     expect(second.status).toBe(200)
@@ -159,6 +176,8 @@ describe('archive restore', () => {
     const pendingRow = archiveRow('arch2')
     expect(pendingRow.status).toBe('restoring')
     expect(pendingRow.restored_rfc_message_id).toBe('original@example.com')
+    expect(pendingRow.restore_token).toBeTruthy()
+    expect(pendingRow.restore_folder).toBe('inbox')
     const second = await callRestore('arch2')
     expect(second.status).toBe(409)
     expect(await second.json()).toMatchObject({ code: 'archive_restore_in_progress' })
@@ -284,11 +303,45 @@ describe('archive restore recovery', () => {
     await callRestore('arch-sync')
     expect(archiveRow('arch-sync').status).toBe('restore_unknown')
 
-    const restored = await findRestoredMessageIds(env, 'acc', ['<ORIGINAL@example.com>'])
+    const token = archiveRow('arch-sync').restore_token!
+    // A copy in another folder (or without this token) must not confirm it.
+    expect(await findRestoredMessageIds(env, 'acc', 'trash', [token])).toEqual(new Set())
+    expect(archiveRow('arch-sync').status).toBe('restore_unknown')
 
-    expect(restored).toEqual(new Set(['original@example.com']))
+    const restored = await findRestoredMessageIds(env, 'acc', 'inbox', [token])
+
+    expect(restored).toEqual(new Set([token]))
     expect(archiveRow('arch-sync').status).toBe('restored')
     expect(archiveRow('arch-sync').restored_at).not.toBeNull()
+  })
+
+  it('verifies the provider before repeating an expired unknown APPEND', async () => {
+    seedArchive('arch-found')
+    database
+      .prepare(
+        `UPDATE archived_messages
+            SET status = 'restore_unknown',
+                restore_started_at = '2020-01-01T00:00:00.000Z',
+                restored_rfc_message_id = 'original@example.com',
+                restore_token = 'attempt-token',
+                restore_folder = 'inbox'
+          WHERE id = 'arch-found'`,
+      )
+      .executeSync()
+    mocks.findRestoredCopyInFolder.mockResolvedValueOnce(true)
+
+    const response = await callRestore('arch-found')
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ ok: true, alreadyRestored: true, recovered: true })
+    expect(mocks.findRestoredCopyInFolder).toHaveBeenCalledWith(
+      env,
+      expect.objectContaining({ id: 'acc' }),
+      'inbox',
+      { token: 'attempt-token', messageId: 'original@example.com' },
+    )
+    expect(mocks.appendMessageToFolder).not.toHaveBeenCalled()
+    expect(archiveRow('arch-found').status).toBe('restored')
   })
 
   it('refuses to touch IMAP when migration 041 is not applied', async () => {

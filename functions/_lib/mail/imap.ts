@@ -10,6 +10,7 @@ import {
   type ImapSecurity,
 } from '../imap/client'
 import { getMailCredentials } from './credentials'
+import { RESTORE_HEADER, restoreTokenFromHeader } from './restore-token'
 import {
   AppendIdentificationError,
   UidValidityChangedError,
@@ -785,6 +786,41 @@ export async function appendMessageToFolder(
   await withImap(env, account, async (connection) => {
     const target = await targetFolder(env, connection, account, folder)
     await connection.append(target, message, '(\\Seen)')
+  })
+}
+
+/**
+ * Check whether a restore copy already exists on the provider in `folder`,
+ * using the dedicated restore token (preferred) or an exact Message-ID match
+ * as fallback for stale rows written before tokens existed. Read-only.
+ */
+export async function findRestoredCopyInFolder(
+  env: Env,
+  account: AccountRow,
+  folder: Folder,
+  target: { token?: string | null; messageId?: string | null },
+): Promise<boolean> {
+  if (!target.token && !target.messageId) {
+    return false
+  }
+  return withImap(env, account, async (connection) => {
+    const name = await targetFolder(env, connection, account, folder)
+    await connection.select(name)
+    const field = target.token ? RESTORE_HEADER : 'Message-ID'
+    const value = target.token ?? target.messageId ?? ''
+    if (!value) {
+      return false
+    }
+    const candidates = await connection.searchHeader(field, value)
+    if (candidates.length === 0) {
+      return false
+    }
+    const headers = await connection.fetchHeaders(candidates)
+    return headers.some((header) =>
+      target.token
+        ? restoreTokenFromHeader(header.header) === target.token
+        : (messageIdFromHeaders(header.header)?.toLowerCase() ?? '') === value.toLowerCase(),
+    )
   })
 }
 

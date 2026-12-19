@@ -5,7 +5,9 @@ import { migrateSqlite } from '../server/adapters/db/migrate'
 import { openSqlite, type SqliteDatabase } from '../server/adapters/db/sqlite'
 import type { Env } from '../functions/_lib/env'
 import { imapMessageId, parseImapMessageId } from '../functions/_lib/mail/ids'
-import { migrateLegacyMessageIds } from '../functions/_lib/sync-migrate'
+import { migrateLegacyMessageIds, migrateLegacyUids } from '../functions/_lib/sync-migrate'
+import { repairLegacyRelayPointers } from '../functions/_lib/mail/relay-target'
+import { parseImapPointer } from '../shared/relay-copy'
 import { findRestoredMessageIds } from '../functions/_lib/sync-restored'
 import { reconciledRetentionPruned } from '../functions/_lib/sync-plan'
 
@@ -26,6 +28,9 @@ function openV180Database(): SqliteDatabase {
     ['archived_messages', 'restored_rfc_message_id'],
     ['archived_messages', 'restored_at'],
     ['archived_messages', 'restore_started_at'],
+    ['archived_messages', 'restore_token'],
+    ['archived_messages', 'restore_folder'],
+    ['imap_sync', 'relay_pointers_repaired'],
   ]) {
     db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
   }
@@ -172,23 +177,104 @@ describe('1.8.0 -> current schema upgrade', () => {
     db.close()
   })
 
-  it('reconciles restored archive ids and retention counters', async () => {
+  it('reconciles restored tokens, destination folders and retention counters', async () => {
     const db = openV180Database()
     migrateSqlite(db, root)
     const env = { DB: db } as unknown as Env
     db.prepare(
       `INSERT INTO archived_messages
-        (id, account_id, original_message_id, message_id, subject, from_email, sent_at, storage_driver, storage_key, archived_at, status, restored_rfc_message_id, restored_at)
-       VALUES ('arch-r', 'acc', 'i_acc.a.1.1', '<Restored@Example.com>', 'Restored', 'a@example.com', ?, 'r2', 'k', ?, 'restored', 'restored@example.com', ?)`,
+        (id, account_id, original_message_id, message_id, subject, from_email, sent_at, storage_driver, storage_key, archived_at, status, restored_rfc_message_id, restored_at, restore_token, restore_folder)
+       VALUES ('arch-r', 'acc', 'i_acc.a.1.1', '<Restored@Example.com>', 'Restored', 'a@example.com', ?, 'r2', 'k', ?, 'restoring', 'restored@example.com', ?, 'token-r', 'inbox')`,
     )
       .bind(now, now, now)
       .executeSync()
-    await expect(
-      findRestoredMessageIds(env, 'acc', ['<RESTORED@example.com>', '<other@example.com>']),
-    ).resolves.toEqual(new Set(['restored@example.com']))
+    await expect(findRestoredMessageIds(env, 'acc', 'inbox', ['token-r', 'other'])).resolves.toEqual(
+      new Set(['token-r']),
+    )
+    const row = db
+      .prepare("SELECT status, restored_at FROM archived_messages WHERE id = 'arch-r'")
+      .executeSync<{ status: string; restored_at: string | null }>().results[0]
+    expect(row.status).toBe('restored')
+    expect(row.restored_at).not.toBeNull()
     expect(reconciledRetentionPruned(1000, 600)).toBe(400)
     expect(reconciledRetentionPruned(800, 600)).toBe(200)
     expect(reconciledRetentionPruned(null, 600)).toBe(0)
+    db.close()
+  })
+
+  it('rewrites legacy relay pointers using the stored Message-ID, including already-migrated rows', async () => {
+    const db = openV180Database()
+    migrateSqlite(db, root)
+    const env = { DB: db } as unknown as Env
+    const insertMessage = db.prepare(
+      `INSERT INTO messages
+        (id, account_id, folder, message_id, from_email, to_json, subject, sent_at, storage_driver, storage_key, status, created_at)
+       VALUES (?, 'relay', 'sent', ?, 'me@example.com', '[]', 'Hi', ?, 'imap', ?, 'sent', ?)`,
+    )
+    // Legacy row migrated by this run.
+    seedLegacyMessage(db, 5)
+    db.prepare("UPDATE imap_messages SET folder = 'sent', uid = 5, message_id = '<same@example.com>', stable_key = 'k5' WHERE account_id = 'acc'")
+      .executeSync()
+    insertMessage
+      .bind('m-legacy', '<same@example.com>', now, 'imap:acc:Sent%20Mail:5', now)
+      .executeSync()
+    // Already migrated row (4-part id) from a previous 1.9.0 migration.
+    db.prepare(
+      `INSERT INTO imap_messages
+        (id, account_id, folder, uid, uid_validity, stable_key, message_id, from_email, to_json, subject, sent_at, created_at, updated_at)
+       VALUES (?, 'acc', 'sent', 6, 88, 'k6', '<migrated@example.com>', 'me@example.com', '[]', 'Hi', ?, ?, ?)`,
+    )
+      .bind(imapMessageId('acc', 'sent', 6, 88), now, now, now)
+      .executeSync()
+    insertMessage
+      .bind('m-migrated', '<migrated@example.com>', now, 'imap:acc:Sent%20Mail:6', now)
+      .executeSync()
+    // Mismatched Message-ID must not be rewritten.
+    insertMessage
+      .bind('m-wrong', '<other@example.com>', now, 'imap:acc:Sent%20Mail:6', now)
+      .executeSync()
+
+    await migrateLegacyMessageIds(env, 'acc', 'sent', 55)
+    const result = await repairLegacyRelayPointers(env, 'acc', 'sent')
+
+    expect(result.repaired).toBe(2)
+    expect(result.skipped).toBe(1)
+    const keys = db
+      .prepare("SELECT id, storage_key FROM messages WHERE account_id = 'relay' ORDER BY id")
+      .executeSync<{ id: string; storage_key: string }>().results
+    expect(parseImapPointer(keys.find((row) => row.id === 'm-legacy')?.storage_key)?.uidValidity).toBe(55)
+    expect(parseImapPointer(keys.find((row) => row.id === 'm-migrated')?.storage_key)?.uidValidity).toBe(88)
+    expect(keys.find((row) => row.id === 'm-wrong')?.storage_key).toBe('imap:acc:Sent%20Mail:6')
+    db.close()
+  })
+
+  it('handles more than 400 legacy rows and migrates remaining UIDs on demand', async () => {
+    const db = openV180Database()
+    migrateSqlite(db, root)
+    const env = { DB: db } as unknown as Env
+    const insert = db.prepare(
+      `INSERT INTO imap_messages
+        (id, account_id, folder, uid, uid_validity, stable_key, from_email, to_json, subject, sent_at, created_at, updated_at)
+       VALUES (?, 'acc', 'inbox', ?, 55, ?, 'sender@example.com', '[]', 'Old', ?, ?, ?)`,
+    )
+    for (let uid = 1; uid <= 410; uid += 1) {
+      insert.bind(imapMessageId('acc', 'inbox', uid), uid, `key-${uid}`, now, now, now).executeSync()
+    }
+
+    const first = await migrateLegacyMessageIds(env, 'acc', 'inbox', 55)
+    expect(first).toEqual({ migrated: 400, remaining: true })
+
+    // A reset cursor + re-ingest migrates only the UIDs it is about to upsert;
+    // this must rename the remaining legacy rows before inserting the new ids.
+    const remaining = db
+      .prepare("SELECT uid FROM imap_messages WHERE account_id = 'acc' AND folder = 'inbox' AND length(id) - length(replace(id, '.', '')) < 3")
+      .executeSync<{ uid: number }>().results
+    expect(remaining).toHaveLength(10)
+    expect(await migrateLegacyUids(env, 'acc', 'inbox', 55, remaining.map((row) => row.uid))).toBe(10)
+    const legacyLeft = db
+      .prepare("SELECT COUNT(*) AS count FROM imap_messages WHERE account_id = 'acc' AND folder = 'inbox' AND length(id) - length(replace(id, '.', '')) < 3")
+      .executeSync<{ count: number }>().results[0]?.count ?? 0
+    expect(legacyLeft).toBe(0)
     db.close()
   })
 })

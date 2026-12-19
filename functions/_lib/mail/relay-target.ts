@@ -13,6 +13,7 @@ import { UidValidityUnverifiedError } from './errors'
 import { isSchemaError } from '../schema'
 import { storageForDriver } from '../storage'
 import { resolveMirrorUidValidities, validityKey } from './validity'
+import { normalizeMessageId } from './thread-key'
 
 /**
  * Some deployments prefer a real mailbox over Drive/R2 for send-only accounts.
@@ -245,4 +246,127 @@ export async function removeStoredCopy(
     return
   }
   await storage.remove(storageKey)
+}
+
+
+/**
+ * Rewrite legacy relay copy pointers (`imap:<acc>:<providerFolder>:<uid>`) to
+ * the current pointer format carrying UIDVALIDITY.
+ *
+ * A legacy pointer is only updated when its mirror row still belongs to the
+ * same copy, proven by matching the stored Message-ID of the relay message
+ * (`messages.message_id`) with the mirror row's Message-ID. Pointers without a
+ * verifiable Message-ID are left untouched (and stay fail-closed). The function
+ * is called once per folder after migration and also repairs databases that
+ * were already migrated without updating the pointers.
+ */
+export async function repairLegacyRelayPointers(
+  env: Env,
+  accountId: string,
+  folder: 'sent' | 'draft',
+): Promise<{ repaired: number; skipped: number }> {
+  let repaired = 0
+  let skipped = 0
+  let afterId = ''
+  for (;;) {
+    let rows: { id: string; storage_key: string; message_id: string | null }[]
+    try {
+      const result = await env.DB.prepare(
+        `SELECT id, storage_key, message_id FROM messages
+          WHERE folder = ?
+            AND storage_driver = 'imap'
+            AND storage_key LIKE ?
+            AND (length(storage_key) - length(replace(storage_key, ':', ''))) = 3
+            AND id > ?
+          ORDER BY id ASC LIMIT 500`,
+      )
+        .bind(folder, `imap:${accountId}:%`, afterId)
+        .all<{ id: string; storage_key: string; message_id: string | null }>()
+      rows = result.results
+    } catch (error) {
+      if (isSchemaError(error)) {
+        return { repaired, skipped }
+      }
+      throw error
+    }
+    if (rows.length === 0) {
+      break
+    }
+    const parsed = rows.map((row) => ({
+      row,
+      pointer: parseImapPointer(row.storage_key),
+    }))
+    const uids = [
+      ...new Set(
+        parsed
+          .map((item) => item.pointer?.uid)
+          .filter((uid): uid is number => typeof uid === 'number' && Number.isInteger(uid) && uid > 0),
+      ),
+    ]
+    const mirrorRows = new Map<
+      number,
+      { uid_validity: number | null; message_id: string | null }
+    >()
+    if (uids.length > 0) {
+      try {
+        const mirrors = await env.DB.prepare(
+          `SELECT uid, uid_validity, message_id FROM imap_messages
+            WHERE account_id = ? AND folder = ?
+              AND uid IN (SELECT value FROM json_each(?))
+              AND uid_validity IS NOT NULL`,
+        )
+          .bind(accountId, folder, JSON.stringify(uids))
+          .all<{ uid: number; uid_validity: number | null; message_id: string | null }>()
+        for (const mirror of mirrors.results) {
+          mirrorRows.set(mirror.uid, mirror)
+        }
+      } catch (error) {
+        if (!isSchemaError(error)) {
+          throw error
+        }
+      }
+    }
+    const updates: D1PreparedStatement[] = []
+    for (const item of parsed) {
+      const pointer = item.pointer
+      if (!pointer || pointer.accountId !== accountId || !pointer.uidValidity) {
+        if (pointer && pointer.accountId === accountId && !pointer.uidValidity) {
+          const mirror = mirrorRows.get(pointer.uid)
+          const relayMessageId = normalizeMessageId(item.row.message_id)
+          const mirrorMessageId = normalizeMessageId(mirror?.message_id)
+          if (
+            mirror &&
+            mirror.uid_validity &&
+            mirror.uid_validity > 0 &&
+            relayMessageId &&
+            relayMessageId === mirrorMessageId
+          ) {
+            updates.push(
+              env.DB.prepare('UPDATE messages SET storage_key = ? WHERE id = ?').bind(
+                encodeImapPointer({
+                  accountId: pointer.accountId,
+                  folder: pointer.folder,
+                  uid: pointer.uid,
+                  uidValidity: mirror.uid_validity,
+                }),
+                item.row.id,
+              ),
+            )
+            repaired += 1
+            continue
+          }
+          skipped += 1
+        }
+        continue
+      }
+    }
+    if (updates.length > 0) {
+      await env.DB.batch(updates)
+    }
+    if (rows.length < 500) {
+      break
+    }
+    afterId = rows[rows.length - 1].id
+  }
+  return { repaired, skipped }
 }

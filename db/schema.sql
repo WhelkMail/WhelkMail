@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS imap_sync (
   last_synced_at TEXT,
   retention_pruned INTEGER NOT NULL DEFAULT 0,
   retention_cutoff TEXT,
+  relay_pointers_repaired INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (account_id, folder)
 );
@@ -344,7 +345,9 @@ CREATE TABLE IF NOT EXISTS archived_messages (
   status TEXT NOT NULL DEFAULT 'stored',
   restored_rfc_message_id TEXT,
   restored_at TEXT,
-  restore_started_at TEXT
+  restore_started_at TEXT,
+  restore_token TEXT,
+  restore_folder TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archived_messages_object ON archived_messages (account_id, storage_key);

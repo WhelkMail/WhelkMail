@@ -17,8 +17,9 @@ import type { Env } from './env'
 import type { PageCursor } from '../../shared/paging'
 import type { ImapConnection, ImapHeader } from './imap/client'
 import { MISSING_FOLDER, withImap, resolveFolderName } from './mail/imap'
-import { normalizeMessageId } from './mail/thread-key'
 import { findRestoredMessageIds } from './sync-restored'
+import { repairLegacyRelayPointers } from './mail/relay-target'
+import { restoreTokenFromHeader } from './mail/restore-token'
 import { applyFilters } from './filters'
 import { indexMessageText } from './mail/search-text'
 import { autoReplyConfig } from './auto-reply'
@@ -26,7 +27,7 @@ import { enqueueAutomationTask } from './automation-tasks'
 import { archiveIndexStatement, archiveUpdateStatement } from './mail/archive-update'
 import { getImapArchiveStorage } from './storage'
 import { imapMessageId, imapMessageIdPrefix } from './mail/ids'
-import { migrateLegacyMessageIds } from './sync-migrate'
+import { migrateLegacyMessageIds, migrateLegacyUids } from './sync-migrate'
 import {
   acquireSyncLock,
   releaseSyncLock,
@@ -76,6 +77,7 @@ export interface SyncRow {
   last_synced_at: string | null
   retention_pruned: number
   retention_cutoff: string | null
+  relay_pointers_repaired?: number
   updated_at: string
 }
 
@@ -475,6 +477,7 @@ async function runSyncChunkLocked(
   const chunkSize = archiveBodies ? 8 : CHUNK_SIZE
   let archiveMore = false
   let migrationPending = false
+  let relayRepairRan = false
   let indexedSnippets = 0
   let aliased = 0
 
@@ -563,6 +566,10 @@ async function runSyncChunkLocked(
     } else {
       const migration = await migrateLegacyMessageIds(env, account.id, folder, details.uidValidity)
       migrationPending = migration.remaining
+      if (!row?.relay_pointers_repaired && (folder === 'sent' || folder === 'draft')) {
+        await repairLegacyRelayPointers(env, account.id, folder)
+        relayRepairRan = true
+      }
     }
 
     if (backfillDone && shouldResumeBackfill(row, details.exists)) {
@@ -614,6 +621,7 @@ async function runSyncChunkLocked(
         folder: Folder
         inReplyTo: string | null
         references: string | null
+        restoreToken: string | null
       }[] = []
       for (const header of headers) {
         const email = await parseHeaders(header.header)
@@ -627,6 +635,7 @@ async function runSyncChunkLocked(
           folder,
           inReplyTo: email.inReplyTo ?? null,
           references: email.references ?? null,
+          restoreToken: restoreTokenFromHeader(header.header),
           row: {
             id,
             account_id: account.id,
@@ -666,16 +675,17 @@ async function runSyncChunkLocked(
         })
       }
 
-      // Copies restored from the archive must not be archived again, deleted by
-      // delete_after_archive, or trigger notifications/forwards/auto-replies.
-      const restoredIds = await findRestoredMessageIds(
+      // Copies restored from the archive carry the restore token in their
+      // header; matching token + destination folder keeps another copy of the
+      // same email (e.g. in Trash) from being mistaken for the restored one.
+      const restoredTokens = await findRestoredMessageIds(
         env,
         account.id,
-        parsed.map((item) => item.row.message_id),
+        folder,
+        parsed.map((item) => item.restoreToken),
       )
       for (const item of parsed) {
-        const normalized = normalizeMessageId(item.row.message_id)
-        if (normalized && restoredIds.has(normalized)) {
+        if (item.restoreToken && restoredTokens.has(item.restoreToken)) {
           item.row.restored_from_archive = 1
         }
       }
@@ -714,6 +724,16 @@ async function runSyncChunkLocked(
         for (const item of parsed) {
           item.row.thread_key = threadKeys.get(item.id) ?? item.stableKey
         }
+        // If a legacy row for one of these UIDs is still waiting for the
+        // background migration, rename it first so the upsert on the new id
+        // cannot collide with it on the unique (account, folder, uid) index.
+        await migrateLegacyUids(
+          env,
+          account.id,
+          folder,
+          details.uidValidity,
+          parsed.map((item) => item.header.uid),
+        )
         await env.DB.batch(
           parsed.map((item) =>
             env.DB.prepare(
@@ -979,6 +999,13 @@ async function runSyncChunkLocked(
         'UPDATE imap_sync SET retention_pruned = ? WHERE account_id = ? AND folder = ?',
       )
         .bind(reconciledRetentionPruned(details.exists, synced), account.id, folder)
+        .run()
+    }
+    if (relayRepairRan) {
+      await env.DB.prepare(
+        'UPDATE imap_sync SET relay_pointers_repaired = 1 WHERE account_id = ? AND folder = ?',
+      )
+        .bind(account.id, folder)
         .run()
     }
 

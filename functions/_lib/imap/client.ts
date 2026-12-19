@@ -26,6 +26,7 @@ export const IMAP_HEADER_FIELDS = [
   'REFERENCES',
   ...[...ALIAS_HEADERS].map((name) => name.toUpperCase()),
   'RECEIVED',
+  'X-WHELKMAIL-RESTORE',
 ].join(' ')
 
 export type ImapSecurity = 'tls' | 'starttls'

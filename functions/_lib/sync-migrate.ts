@@ -12,46 +12,19 @@ export interface MigrationResult {
   remaining: boolean
 }
 
-/**
- * Move mirror rows written before UIDVALIDITY became part of the id to the new
- * `<account>.<folder>.<uid>.<uidvalidity>` identity.
- *
- * Every table that references a message id follows the rename in the same
- * batch: labels, archive index, body cache, pending automation tasks, forward
- * log, deletion log and auto-reply log (which falls back to the mirror id when
- * the message has no Message-ID header). Rows are processed in small batches
- * with a per-run cap and the query only selects legacy ids, so an interrupted
- * or large migration resumes on the next sync instead of loading a whole
- * folder into memory.
- */
-export async function migrateLegacyMessageIds(
+const LEGACY_ID_FILTER = "length(id) - length(replace(id, '.', '')) < 3"
+
+async function migrateLegacyRows(
   env: Env,
   accountId: string,
   folder: Folder,
-  uidValidity: number | null,
-  options: { maxRows?: number } = {},
-): Promise<MigrationResult> {
-  if (!uidValidity) {
-    return { migrated: 0, remaining: false }
-  }
-  const maxRows = Math.max(1, options.maxRows ?? MIGRATION_MAX_ROWS_PER_RUN)
-  let migrated = 0
-  while (migrated < maxRows) {
-    const limit = Math.min(MIGRATION_BATCH_ROWS, maxRows - migrated)
-    const rows = await env.DB.prepare(
-      `SELECT id, uid FROM imap_messages
-        WHERE account_id = ? AND folder = ?
-          AND length(id) - length(replace(id, '.', '')) < 3
-        ORDER BY uid ASC LIMIT ?`,
-    )
-      .bind(accountId, folder, limit)
-      .all<{ id: string; uid: number }>()
-    const pending = rows.results
-    if (pending.length === 0) {
-      return { migrated, remaining: false }
-    }
+  uidValidity: number,
+  rows: { id: string; uid: number }[],
+): Promise<void> {
+  for (let index = 0; index < rows.length; index += MIGRATION_BATCH_ROWS) {
+    const chunk = rows.slice(index, index + MIGRATION_BATCH_ROWS)
     const statements: D1PreparedStatement[] = []
-    for (const row of pending) {
+    for (const row of chunk) {
       const nextId = imapMessageId(accountId, folder, row.uid, uidValidity)
       if (nextId === row.id) {
         statements.push(
@@ -92,6 +65,47 @@ export async function migrateLegacyMessageIds(
       )
     }
     await env.DB.batch(statements)
+  }
+}
+
+/**
+ * Move mirror rows written before UIDVALIDITY became part of the id to the new
+ * `<account>.<folder>.<uid>.<uidvalidity>` identity.
+ *
+ * Every table that references a message id follows the rename in the same
+ * batch: labels, archive index, body cache, pending automation tasks, forward
+ * log, deletion log and auto-reply log (which falls back to the mirror id when
+ * the message has no Message-ID header). Rows are processed in small batches
+ * with a per-run cap and the query only selects legacy ids, so an interrupted
+ * or large migration resumes on the next sync instead of loading a whole
+ * folder into memory.
+ */
+export async function migrateLegacyMessageIds(
+  env: Env,
+  accountId: string,
+  folder: Folder,
+  uidValidity: number | null,
+  options: { maxRows?: number } = {},
+): Promise<MigrationResult> {
+  if (!uidValidity) {
+    return { migrated: 0, remaining: false }
+  }
+  const maxRows = Math.max(1, options.maxRows ?? MIGRATION_MAX_ROWS_PER_RUN)
+  let migrated = 0
+  while (migrated < maxRows) {
+    const limit = Math.min(MIGRATION_BATCH_ROWS, maxRows - migrated)
+    const rows = await env.DB.prepare(
+      `SELECT id, uid FROM imap_messages
+        WHERE account_id = ? AND folder = ? AND ${LEGACY_ID_FILTER}
+        ORDER BY uid ASC LIMIT ?`,
+    )
+      .bind(accountId, folder, limit)
+      .all<{ id: string; uid: number }>()
+    const pending = rows.results
+    if (pending.length === 0) {
+      return { migrated, remaining: false }
+    }
+    await migrateLegacyRows(env, accountId, folder, uidValidity, pending)
     migrated += pending.length
     if (pending.length < limit) {
       return { migrated, remaining: false }
@@ -99,11 +113,49 @@ export async function migrateLegacyMessageIds(
   }
   const more = await env.DB.prepare(
     `SELECT 1 AS one FROM imap_messages
-      WHERE account_id = ? AND folder = ?
-        AND length(id) - length(replace(id, '.', '')) < 3
+      WHERE account_id = ? AND folder = ? AND ${LEGACY_ID_FILTER}
       LIMIT 1`,
   )
     .bind(accountId, folder)
     .first<{ one: number }>()
   return { migrated, remaining: Boolean(more) }
+}
+
+/**
+ * Migrate only the legacy rows for a specific set of UIDs.
+ *
+ * Used right before a sync upserts re-fetched messages (reset cursors, rescan,
+ * backfill): the existing legacy row is renamed to the new id first, so the
+ * insert updates that row instead of colliding on the unique
+ * (account_id, folder, uid) index while the background migration is still
+ * working through the rest of the folder.
+ */
+export async function migrateLegacyUids(
+  env: Env,
+  accountId: string,
+  folder: Folder,
+  uidValidity: number | null,
+  uids: number[],
+): Promise<number> {
+  if (!uidValidity) {
+    return 0
+  }
+  const unique = [...new Set(uids.filter((uid) => Number.isInteger(uid) && uid > 0))]
+  let migrated = 0
+  for (let index = 0; index < unique.length; index += 200) {
+    const chunk = unique.slice(index, index + 200)
+    const rows = await env.DB.prepare(
+      `SELECT id, uid FROM imap_messages
+        WHERE account_id = ? AND folder = ?
+          AND uid IN (SELECT value FROM json_each(?))
+          AND ${LEGACY_ID_FILTER}`,
+    )
+      .bind(accountId, folder, JSON.stringify(chunk))
+      .all<{ id: string; uid: number }>()
+    if (rows.results.length > 0) {
+      await migrateLegacyRows(env, accountId, folder, uidValidity, rows.results)
+      migrated += rows.results.length
+    }
+  }
+  return migrated
 }
