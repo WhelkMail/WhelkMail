@@ -23,6 +23,10 @@ export interface RelayResult {
   undelivered?: string[]
 }
 
+export interface RelayVerification {
+  detail: string
+}
+
 export interface RelayAdapter {
   provider: string
   label: string
@@ -31,6 +35,11 @@ export interface RelayAdapter {
   // providers that limit it. Checked in send.ts before anything is sent.
   maxRecipients?: number
   send(message: RelayMessage): Promise<RelayResult>
+  /**
+   * Optional read-only credential check used by "Test connection". Providers
+   * without it are reported as configured without contacting the API.
+   */
+  verify?: () => Promise<RelayVerification>
 }
 
 /**

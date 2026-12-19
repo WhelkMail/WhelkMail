@@ -31,7 +31,7 @@ const MAX_ATTACHMENT_BYTES: Record<string, number> = {
   smtp2go: 15 * 1024 * 1024,
   resend: 15 * 1024 * 1024,
   mailgun: 15 * 1024 * 1024,
-  brevo: 8 * 1024 * 1024,
+  brevo: 7 * 1024 * 1024,
   sendgrid: 15 * 1024 * 1024,
   mailjet: 12 * 1024 * 1024,
   postmark: 15 * 1024 * 1024,

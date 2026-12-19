@@ -2,6 +2,8 @@ import { getAccountRow } from '../../../_lib/db'
 import type { Env } from '../../../_lib/env'
 import { fail, json } from '../../../_lib/http'
 import { withImap } from '../../../_lib/mail/imap'
+import { getRelay } from '../../../_lib/relay'
+import { isRelayRejection } from '../../../_lib/relay/types'
 import { getMailCredentials } from '../../../_lib/mail/credentials'
 import { SmtpConnection, type SmtpSecurity } from '../../../_lib/smtp/client'
 
@@ -12,7 +14,22 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
     return fail('Account not found', 404, undefined, 'account_not_found')
   }
   if (row.kind !== 'imap') {
-    return json({ ok: true, kind: 'relay' })
+    try {
+      const relay = await getRelay(context.env, row)
+      if (relay.verify) {
+        const result = await relay.verify()
+        return json({ ok: true, kind: 'relay', checks: { relay: result.detail } })
+      }
+      return json({ ok: true, kind: 'relay', checks: { relay: 'configured' } })
+    } catch (error) {
+      const rejected = isRelayRejection(error)
+      return fail(
+        'Relay connection failed',
+        rejected ? 400 : 502,
+        error instanceof Error ? error.message : 'Relay error',
+        rejected ? 'relay_rejected' : 'relay_check_failed',
+      )
+    }
   }
 
   const checks: Record<string, string> = {}

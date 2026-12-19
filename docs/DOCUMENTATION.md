@@ -332,7 +332,7 @@ Relay accounts are for send-only domains. Supported providers:
 - Credentials can be entered per account in the UI and are encrypted.
 - Deployment-level `RELAY_*` variables act as a fallback.
 - The sender domain must be verified with the provider (SPF/DKIM).
-- Conservative attachment limits are enforced per provider: 15 MB for most, 12 MB for Mailjet, 8 MB for Brevo.
+- Conservative attachment limits are enforced per provider: 15 MB for most, 12 MB for Mailjet, 7 MB for Brevo (base64 overhead within Brevo's 10 MB message limit).
 
 Archive storage:
 
