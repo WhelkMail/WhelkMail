@@ -98,7 +98,7 @@ export function DiagnosticsPanel() {
               <table className="w-full text-left text-[11px]">
                 <thead className="text-muted">
                   <tr>
-                    <th className="py-1 pr-3 font-medium">Account</th>
+                    <th className="py-1 pr-3 font-medium">{t('diagnostics.account')}</th>
                     <th className="py-1 pr-3 font-medium">{t('diagnostics.status')}</th>
                     <th className="py-1 pr-3 font-medium">{t('diagnostics.lastSync')}</th>
                   </tr>

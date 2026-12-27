@@ -473,7 +473,7 @@ function AccountCard({
                 <input
                   value={imapHost}
                   onChange={(event) => setImapHost(event.target.value)}
-                  placeholder="imap.esempio.it"
+                  placeholder="imap.example.com"
                   className="w-full rounded-lg border border-line px-2 py-1.5 text-xs outline-none focus:border-brand"
                 />
                 <div className="flex gap-2">
@@ -498,7 +498,7 @@ function AccountCard({
                 <input
                   value={smtpHost}
                   onChange={(event) => setSmtpHost(event.target.value)}
-                  placeholder="smtp.esempio.it"
+                  placeholder="smtp.example.com"
                   className="w-full rounded-lg border border-line px-2 py-1.5 text-xs outline-none focus:border-brand"
                 />
                 <div className="flex gap-2">
