@@ -2,13 +2,57 @@ import PostalMime, { type Address, type Email } from 'postal-mime'
 import type { AttachmentMeta, Mailbox } from '../../../shared/types'
 import { toBase64 } from '../crypto'
 
+/**
+ * Decode raw header bytes. Some senders (Tencent Exmail system mail) put raw
+ * GBK bytes in display names instead of RFC 2047 encoded-words; decoding
+ * those as UTF-8 produces replacement characters. Valid UTF-8 wins; only
+ * when it fails do we fall back to GBK.
+ */
+export function decodeHeaderBytes(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    return new TextDecoder('gbk').decode(bytes)
+  }
+}
+
 export async function parseHeaders(header: string): Promise<Email> {
   return PostalMime.parse(`${header}\r\n\r\n`)
 }
 
 export async function parseFull(bytes: Uint8Array): Promise<Email> {
+  // Re-encode a non-UTF-8 header block (raw GBK display names) as UTF-8 so
+  // the parser does not mangle it; the body keeps its original bytes and
+  // declared charset handling.
+  const split = indexOfHeaderEnd(bytes)
+  if (split > 0) {
+    const head = bytes.subarray(0, split)
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(head)
+    } catch {
+      const headUtf8 = new TextEncoder().encode(new TextDecoder('gbk').decode(head))
+      const merged = new Uint8Array(headUtf8.byteLength + (bytes.byteLength - split))
+      merged.set(headUtf8, 0)
+      merged.set(bytes.subarray(split), headUtf8.byteLength)
+      return PostalMime.parse(merged.buffer as ArrayBuffer)
+    }
+  }
   const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
   return PostalMime.parse(buffer)
+}
+
+function indexOfHeaderEnd(bytes: Uint8Array): number {
+  for (let i = 0; i + 3 < bytes.byteLength; i++) {
+    if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10) {
+      return i
+    }
+  }
+  for (let i = 0; i + 1 < bytes.byteLength; i++) {
+    if (bytes[i] === 10 && bytes[i + 1] === 10) {
+      return i
+    }
+  }
+  return -1
 }
 
 export function toMailbox(address: Address | undefined): Mailbox {
