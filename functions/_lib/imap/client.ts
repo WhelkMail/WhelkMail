@@ -1,5 +1,5 @@
 import { toBase64 } from '../crypto'
-import { ALIAS_HEADERS } from '../mail/parse'
+import { ALIAS_HEADERS, decodeHeaderBytes } from '../mail/parse'
 import {
   mailSocketConnector,
   type MailSocketConfig,
@@ -531,7 +531,7 @@ export class ImapConnection {
         uid: Number(uidMatch[1]),
         flags: flagsMatch ? flagsMatch[1].split(/\s+/).filter(Boolean) : [],
         size: sizeMatch ? Number(sizeMatch[1]) : part.literal.byteLength,
-        header: decoder.decode(part.literal),
+        header: decodeHeaderBytes(part.literal),
         hasAttachments: bodyStructureHasAttachment(extractBodyStructure(part.line)),
       })
     }
