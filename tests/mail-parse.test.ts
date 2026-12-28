@@ -4,6 +4,8 @@ import {
   bodyText,
   cleanPreviewText,
   dateOf,
+  decodeHeaderBytes,
+  parseFull,
   parseHeaders,
   toMailbox,
   toMailboxes,
@@ -121,5 +123,63 @@ describe('alias address extraction', () => {
       ['X-Forwarded-For: shop=orders@mydomain.example me@gmail.example', 'X-Original-To: a!b@mydomain.example'].join('\r\n'),
     )
     expect(aliasAddresses(email)).toEqual(['shop=orders@mydomain.example', 'me@gmail.example', 'a!b@mydomain.example'])
+  })
+})
+
+describe('raw header decoding (GBK fallback)', () => {
+  const gbkTencent = new Uint8Array([204, 218, 209, 182, 198, 243, 210, 181, 211, 202, 207, 228]) // 腾讯企业邮箱 in GBK
+  const ascii = (text: string) => new TextEncoder().encode(text)
+  const join = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0))
+    let offset = 0
+    for (const part of parts) { out.set(part, offset); offset += part.byteLength }
+    return out
+  }
+
+  it('decodes a raw GBK display name', () => {
+    const header = join(ascii('From: '), gbkTencent, ascii(' <admin@exmail.qq.com>\r\n'))
+    expect(decodeHeaderBytes(header)).toBe('From: 腾讯企业邮箱 <admin@exmail.qq.com>\r\n')
+  })
+
+  it('keeps valid UTF-8 as UTF-8', () => {
+    const header = ascii('From: 腾讯企业邮箱 <admin@example.com>\r\nSubject: café\r\n')
+    expect(decodeHeaderBytes(header)).toBe('From: 腾讯企业邮箱 <admin@example.com>\r\nSubject: café\r\n')
+  })
+
+  it('leaves RFC 2047 encoded-words for the parser', async () => {
+    const header = 'From: =?UTF-8?B?6IW+6K6v?= <admin@example.com>\r\n'
+    expect(decodeHeaderBytes(ascii(header))).toBe(header)
+    const email = await parseHeaders(header.trimEnd())
+    expect(toMailbox(email.from).name).toBe('腾讯')
+  })
+
+  it('does not reinterpret Latin-1 / windows-1252 single high bytes as GBK', () => {
+    const latin1 = new Uint8Array([...ascii('From: caf'), 0xe9, ...ascii(' <a@example.com>\r\n')])
+    const decoded = decodeHeaderBytes(latin1)
+    expect(decoded).not.toContain('café')
+    expect(decoded).toContain('\uFFFD')
+    const smartQuotes = new Uint8Array([...ascii('Subject: '), 0x93, ...ascii('hello'), 0x94, ...ascii('\r\n')])
+    expect(decodeHeaderBytes(smartQuotes)).toContain('\uFFFD')
+  })
+
+  it('decodes line by line when UTF-8 and GBK lines are mixed', () => {
+    const header = join(
+      ascii('Subject: café\r\nFrom: '), gbkTencent, ascii(' <admin@exmail.qq.com>\r\n'),
+    )
+    expect(decodeHeaderBytes(header)).toBe(
+      'Subject: café\r\nFrom: 腾讯企业邮箱 <admin@exmail.qq.com>\r\n',
+    )
+  })
+
+  it('preserves the original MIME body bytes when the header is re-encoded', async () => {
+    const body = 'Body caf\xe9 in Latin-1, declared as such.'
+    const raw = join(
+      ascii('From: '), gbkTencent, ascii(' <admin@exmail.qq.com>\r\n'),
+      ascii('Subject: test\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n'),
+      new Uint8Array([...body].map((c) => c.charCodeAt(0))),
+    )
+    const email = await parseFull(raw)
+    expect(toMailbox(email.from).name).toBe('腾讯企业邮箱')
+    expect(email.text).toContain('Body café in Latin-1')
   })
 })
