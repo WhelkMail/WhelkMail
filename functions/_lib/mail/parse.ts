@@ -40,13 +40,48 @@ function decodeHeaderLine(line: Uint8Array): string {
   } catch {
     // fall through to the conservative GBK check
   }
-  if (looksLikeGbk(line)) {
-    const decoded = new TextDecoder('gbk').decode(line)
-    if (!decoded.includes('\uFFFD') && [...decoded].every(isAsciiOrCjk)) {
-      return decoded
+  return decodeGbkLine(line) ?? new TextDecoder('utf-8').decode(line)
+}
+
+/** The GBK decoding of a line, or null when the conservative check rejects it. */
+function decodeGbkLine(line: Uint8Array): string | null {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(line)
+    return null // valid UTF-8 is never reinterpreted as GBK
+  } catch {
+    // not valid UTF-8; fall through to the conservative GBK check
+  }
+  if (!looksLikeGbk(line)) return null
+  const decoded = new TextDecoder('gbk').decode(line)
+  return !decoded.includes('\uFFFD') && [...decoded].every(isAsciiOrCjk) ? decoded : null
+}
+
+/**
+ * The header block with only the lines accepted as GBK re-encoded as UTF-8;
+ * every other line keeps its original bytes, so a line the GBK check rejects
+ * (Latin-1 / windows-1252 high bytes, ...) reaches the parser exactly as it
+ * arrived instead of being lossily re-encoded. Null when no line is GBK.
+ */
+function rewriteGbkHeaderLines(head: Uint8Array): Uint8Array | null {
+  const parts: Uint8Array[] = []
+  let rewrote = false
+  for (const line of splitHeaderLines(head)) {
+    const gbk = decodeGbkLine(line)
+    if (gbk === null) {
+      parts.push(line)
+    } else {
+      parts.push(new TextEncoder().encode(gbk))
+      rewrote = true
     }
   }
-  return new TextDecoder('utf-8').decode(line)
+  if (!rewrote) return null
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0))
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.byteLength
+  }
+  return out
 }
 
 /** Every non-ASCII byte must be part of a valid GBK double-byte pair. */
@@ -81,21 +116,17 @@ export async function parseHeaders(header: string): Promise<Email> {
 }
 
 export async function parseFull(bytes: Uint8Array): Promise<Email> {
-  // Re-encode the header block as UTF-8 only when the conservative decoder
-  // actually changed it (raw GBK display names), so the parser does not
-  // mangle it; the body keeps its original bytes and declared charset
+  // Re-encode only the header lines the conservative decoder accepts as GBK
+  // (raw GBK display names), so the parser does not mangle them; lines it
+  // rejects and the body keep their original bytes and declared charset
   // handling, byte for byte.
   const split = indexOfHeaderEnd(bytes)
   if (split > 0) {
-    const head = bytes.subarray(0, split)
-    const decoded = decodeHeaderBytes(head)
-    const headUtf8 = new TextEncoder().encode(decoded)
-    const unchanged =
-      headUtf8.byteLength === head.byteLength && headUtf8.every((byte, i) => byte === head[i])
-    if (!unchanged) {
-      const merged = new Uint8Array(headUtf8.byteLength + (bytes.byteLength - split))
-      merged.set(headUtf8, 0)
-      merged.set(bytes.subarray(split), headUtf8.byteLength)
+    const head = rewriteGbkHeaderLines(bytes.subarray(0, split))
+    if (head !== null) {
+      const merged = new Uint8Array(head.byteLength + (bytes.byteLength - split))
+      merged.set(head, 0)
+      merged.set(bytes.subarray(split), head.byteLength)
       return PostalMime.parse(merged.buffer as ArrayBuffer)
     }
   }
