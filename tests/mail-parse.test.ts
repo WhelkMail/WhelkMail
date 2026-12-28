@@ -182,4 +182,18 @@ describe('raw header decoding (GBK fallback)', () => {
     expect(toMailbox(email.from).name).toBe('腾讯企业邮箱')
     expect(email.text).toContain('Body café in Latin-1')
   })
+
+  it('keeps the original bytes of header lines the GBK check rejects', async () => {
+    // A GBK display name next to a raw Latin-1 subject byte: only the GBK
+    // line may be re-encoded. Re-encoding the whole header block would turn
+    // the Latin-1 byte into a UTF-8 replacement character before the parser
+    // sees it; preserved, the parser decodes it as é.
+    const raw = join(
+      ascii('From: '), gbkTencent, ascii(' <admin@exmail.qq.com>\r\n'),
+      ascii('Subject: caf'), new Uint8Array([0xe9]), ascii('\r\n\r\nbody'),
+    )
+    const email = await parseFull(raw)
+    expect(toMailbox(email.from).name).toBe('腾讯企业邮箱')
+    expect(email.subject).toBe('café')
+  })
 })
