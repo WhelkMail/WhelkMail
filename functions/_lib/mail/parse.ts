@@ -5,15 +5,75 @@ import { toBase64 } from '../crypto'
 /**
  * Decode raw header bytes. Some senders (Tencent Exmail system mail) put raw
  * GBK bytes in display names instead of RFC 2047 encoded-words; decoding
- * those as UTF-8 produces replacement characters. Valid UTF-8 wins; only
- * when it fails do we fall back to GBK.
+ * those as UTF-8 produces replacement characters.
+ *
+ * The fallback is deliberately conservative and applied per header line, so
+ * a valid UTF-8 line is never reinterpreted because another line is GBK:
+ * a line is decoded as GBK only when it is not valid UTF-8, every non-ASCII
+ * byte forms a structurally valid GBK pair, decoding yields no replacement
+ * characters, and every decoded non-ASCII character is a CJK ideograph or
+ * fullwidth punctuation. Anything else (Latin-1 / windows-1252 single high
+ * bytes, stray continuation bytes, ...) keeps the previous lossy UTF-8
+ * decoding instead of being guessed at. RFC 2047 encoded-words are pure
+ * ASCII and pass through untouched for the parser to decode.
  */
 export function decodeHeaderBytes(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    return new TextDecoder('gbk').decode(bytes)
+  return splitHeaderLines(bytes).map(decodeHeaderLine).join('')
+}
+
+function splitHeaderLines(bytes: Uint8Array): Uint8Array[] {
+  const lines: Uint8Array[] = []
+  let start = 0
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] === 10) {
+      lines.push(bytes.subarray(start, i + 1))
+      start = i + 1
+    }
   }
+  if (start < bytes.byteLength) lines.push(bytes.subarray(start))
+  return lines
+}
+
+function decodeHeaderLine(line: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(line)
+  } catch {
+    // fall through to the conservative GBK check
+  }
+  if (looksLikeGbk(line)) {
+    const decoded = new TextDecoder('gbk').decode(line)
+    if (!decoded.includes('\uFFFD') && [...decoded].every(isAsciiOrCjk)) {
+      return decoded
+    }
+  }
+  return new TextDecoder('utf-8').decode(line)
+}
+
+/** Every non-ASCII byte must be part of a valid GBK double-byte pair. */
+function looksLikeGbk(bytes: Uint8Array): boolean {
+  let pairs = 0
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const byte = bytes[i]
+    if (byte < 0x80) continue
+    const trail = bytes[i + 1]
+    if (byte < 0x81 || byte > 0xfe || trail === undefined || trail < 0x40 || trail > 0xfe || trail === 0x7f) {
+      return false
+    }
+    pairs++
+    i++
+  }
+  return pairs > 0
+}
+
+function isAsciiOrCjk(char: string): boolean {
+  const code = char.codePointAt(0) ?? 0
+  return (
+    code < 0x80 ||
+    (code >= 0x3000 && code <= 0x303f) || // CJK punctuation
+    (code >= 0x3400 && code <= 0x4dbf) || // CJK ext. A
+    (code >= 0x4e00 && code <= 0x9fff) || // CJK unified
+    (code >= 0xff00 && code <= 0xffef) // fullwidth forms
+  )
 }
 
 export async function parseHeaders(header: string): Promise<Email> {
@@ -21,16 +81,18 @@ export async function parseHeaders(header: string): Promise<Email> {
 }
 
 export async function parseFull(bytes: Uint8Array): Promise<Email> {
-  // Re-encode a non-UTF-8 header block (raw GBK display names) as UTF-8 so
-  // the parser does not mangle it; the body keeps its original bytes and
-  // declared charset handling.
+  // Re-encode the header block as UTF-8 only when the conservative decoder
+  // actually changed it (raw GBK display names), so the parser does not
+  // mangle it; the body keeps its original bytes and declared charset
+  // handling, byte for byte.
   const split = indexOfHeaderEnd(bytes)
   if (split > 0) {
     const head = bytes.subarray(0, split)
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(head)
-    } catch {
-      const headUtf8 = new TextEncoder().encode(new TextDecoder('gbk').decode(head))
+    const decoded = decodeHeaderBytes(head)
+    const headUtf8 = new TextEncoder().encode(decoded)
+    const unchanged =
+      headUtf8.byteLength === head.byteLength && headUtf8.every((byte, i) => byte === head[i])
+    if (!unchanged) {
       const merged = new Uint8Array(headUtf8.byteLength + (bytes.byteLength - split))
       merged.set(headUtf8, 0)
       merged.set(bytes.subarray(split), headUtf8.byteLength)
