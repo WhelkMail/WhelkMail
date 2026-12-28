@@ -603,7 +603,7 @@ export function Compose({
               onChange={setTo}
               contacts={contacts}
               onAddContact={onAddContact}
-              placeholder="destinatario@dominio.it"
+              placeholder="recipient@example.com"
               inputClassName="w-full bg-transparent outline-none"
             />
             <div className="flex shrink-0 gap-2 text-xs text-muted">

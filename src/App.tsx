@@ -54,7 +54,7 @@ import { Topbar } from './components/Topbar'
 import { UpdateNotice } from './components/UpdateNotice'
 
 export default function App() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const tRef = useRef(t)
   useEffect(() => {
     tRef.current = t
@@ -1220,9 +1220,10 @@ export default function App() {
       .split(/\r?\n/)
       .map((line) => `> ${line}`)
       .join('\n')
-    const text = `\n\nOn ${new Date(message.date).toLocaleString()}, ${displayAddress(
-      message.from,
-    )} wrote:\n${quoted}`
+    const text = `\n\n${t('compose.replyQuoteHeader', {
+      date: new Date(message.date).toLocaleString(locale),
+      from: displayAddress(message.from),
+    })}\n${quoted}`
     // Gmail quietly keeps people you reply to in Other contacts. Doing it when
     // the reply opens means an interrupted reply still remembers the address.
     if (contactAutoAdd) {

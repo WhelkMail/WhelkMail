@@ -18,10 +18,13 @@ function formatDate(value: string | null, locale: string): string {
   if (Number.isNaN(date.getTime())) {
     return ''
   }
-  return date.toLocaleString(locale === 'pt-BR' ? 'pt-BR' : locale === 'it' ? 'it-IT' : 'en-GB', {
-    dateStyle: 'short',
-    timeStyle: 'short',
-  })
+  return date.toLocaleString(
+    locale === 'pt-BR' ? 'pt-BR' : locale === 'it' ? 'it-IT' : locale === 'zh-CN' ? 'zh-CN' : 'en-GB',
+    {
+      dateStyle: 'short',
+      timeStyle: 'short',
+    },
+  )
 }
 
 export function RetentionSettings({ days }: RetentionSettingsProps) {

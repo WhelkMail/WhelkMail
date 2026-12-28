@@ -9,7 +9,8 @@ export function cn(...inputs: ClassValue[]): string {
 export function formatDate(value: string, locale: string = 'en'): string {
   const date = new Date(value)
   const now = new Date()
-  const intl = locale === 'pt-BR' ? 'pt-BR' : locale === 'it' ? 'it-IT' : 'en-US'
+  const intl =
+    locale === 'pt-BR' ? 'pt-BR' : locale === 'it' ? 'it-IT' : locale === 'zh-CN' ? 'zh-CN' : 'en-US'
   const sameDay =
     date.getFullYear() === now.getFullYear() &&
     date.getMonth() === now.getMonth() &&
