@@ -55,7 +55,7 @@
     "@tailwindcss/vite": "^4.3.4",
     "clsx": "^2.1.1",
     "dompurify": "^3.5.1",
-    "lucide-react": "^1.68.0",
+    "lucide-react": "^1.97.0",
     "postal-mime": "^4.2.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
